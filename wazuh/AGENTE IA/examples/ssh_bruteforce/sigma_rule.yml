@@ -1,0 +1,25 @@
+title: SSH Brute Force Password Guessing Threshold
+id: 3f22b4d8-4a0e-4d5e-b58a-819b93e0142a
+status: experimental
+description: Detects repeated SSH authentication failures from the same source IP indicative of automated brute-force or password spraying attacks.
+references:
+    - https://attack.mitre.org/techniques/T1110/001/
+    - https://attack.mitre.org/techniques/T1098/004/
+author: AI Detection Engineering Agent (Sample Output)
+logsource:
+    product: linux
+    service: sshd
+detection:
+    selection:
+        - 'Failed password for'
+        - 'Failed password for invalid user'
+    condition: selection | count() by src_ip >= 8
+    timeframe: 2m
+falsepositives:
+    - Misconfigured automation scripts or CI runners using stale SSH credentials
+level: high
+tags:
+    - attack.credential_access
+    - attack.t1110.001
+    - attack.persistence
+    - attack.t1098.004

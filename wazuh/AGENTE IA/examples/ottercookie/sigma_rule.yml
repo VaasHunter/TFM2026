@@ -1,0 +1,30 @@
+title: OtterCookie Infostealer Node.js and Encoded PowerShell Execution
+id: 6d3b2b6e-91c4-4f2d-8f35-48c4f1d27d11
+status: experimental
+description: Detects suspicious Node.js or encoded PowerShell execution from user AppData directories associated with OtterCookie infostealer staging.
+references:
+    - https://attack.mitre.org/techniques/T1059/007/
+    - https://attack.mitre.org/techniques/T1555/003/
+author: AI Detection Engineering Agent (Sample Output)
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection_node_appdata:
+        Image|endswith: '\node.exe'
+        CommandLine|contains: '\AppData\Roaming\'
+    selection_ps_encoded:
+        Image|endswith: '\powershell.exe'
+        CommandLine|contains|all:
+            - '-enc'
+            - 'AppData'
+    condition: selection_node_appdata or selection_ps_encoded
+falsepositives:
+    - Legitimate Electron or Node.js developer tooling installed in user AppData paths
+level: high
+tags:
+    - attack.execution
+    - attack.t1059.007
+    - attack.t1059.001
+    - attack.credential_access
+    - attack.t1555.003

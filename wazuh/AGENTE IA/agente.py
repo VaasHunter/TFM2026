@@ -1,21 +1,28 @@
+import argparse
+import base64
+import contextlib
+import glob
+import hashlib
+import json
+import logging
 import os
 import re
-import json
-import glob
+import ssl
 import time
-import hashlib
-import argparse
-import contextlib
-import urllib.request
+import traceback
 import urllib.error
 import urllib.parse
-import ssl
-import xml.etree.ElementTree as ET  # FIX #28 — validación local del XML
-from pypdf import PdfReader
-from google import genai
-from google.genai import types
+import urllib.request
 from datetime import datetime
-from typing import Dict, Any, Optional
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+# FIX #28 — validación local del XML (prefiere defusedxml contra XML bombs/XXE)
+try:
+    import defusedxml.ElementTree as ET
+    _DEFUSEDXML_DISPONIBLE = True
+except ImportError:
+    import xml.etree.ElementTree as ET
+    _DEFUSEDXML_DISPONIBLE = False
 
 # FIX #25 — cargar variables desde .env si existe
 try:
@@ -24,61 +31,109 @@ try:
 except ImportError:
     pass  # Si no está instalado, usa las variables de entorno normales
 
-# FIX #49 — pyyaml es opcional; si no está instalado se omite la validación
-# local de la regla Sigma (no es una dependencia dura del agente).
+try:
+    from google import genai
+    from google.genai import types
+except ImportError:
+    genai = None  # type: ignore[assignment]
+    types = None  # type: ignore[assignment]
+
+try:
+    from pypdf import PdfReader
+except ImportError:
+    PdfReader = None  # type: ignore[assignment]
+
+# FIX #49 — pyyaml es opcional en tiempo de importación; si no está instalado
+# se emite una advertencia explícita al omitir la validación local de Sigma.
 try:
     import yaml
     _YAML_DISPONIBLE = True
 except ImportError:
+    yaml = None  # type: ignore[assignment]
     _YAML_DISPONIBLE = False
+
+logger = logging.getLogger("wazuh_ai_agent")
 
 # ==========================================
 # CONFIGURACIÓN
 # ==========================================
-INPUTS_DIR  = 'inputs'
+INPUTS_DIR = 'inputs'
 PENDING_DIR = 'pending_review'
-REPO_PATH   = 'rules_repo.json'
-MAX_CHARS   = 30000  # FIX #23 — aumentado de 12.000 a 30.000 (~60 págs)
+REPO_PATH = 'rules_repo.json'
+MAX_CHARS = 30000  # FIX #23 — aumentado de 12.000 a 30.000 (~60 págs)
+MAX_INPUT_BYTES = 20 * 1024 * 1024  # Límite de 20 MB para prevenir DoS en lectura
 
 # FIX #18 — modelo parametrizable via variable de entorno
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite")
+GEMINI_TIMEOUT_SECONDS = int(os.environ.get("GEMINI_TIMEOUT_SECONDS", "60"))
 
 # FIX #24 — configuración API REST Wazuh (via variables de entorno)
-WAZUH_API_URL  = os.environ.get("WAZUH_API_URL",  "https://TU_MANAGER:55000")
+WAZUH_API_URL = os.environ.get(
+    "WAZUH_API_URL", "https://wazuh-manager.example.local:55000"
+).rstrip("/")
 WAZUH_API_USER = os.environ.get("WAZUH_API_USER", "wazuh")
 WAZUH_API_PASS = os.environ.get("WAZUH_API_PASS", "")
 
-# FIX #34 — verificación SSL configurable (lab: false; producción: true)
-WAZUH_VERIFY_SSL = os.environ.get("WAZUH_VERIFY_SSL", "false").lower() == "true"
+# FIX #34 — verificación SSL fail-closed por defecto (lab: false; producción: true)
+WAZUH_VERIFY_SSL = os.environ.get("WAZUH_VERIFY_SSL", "true").strip().lower() not in (
+    "false",
+    "0",
+    "no",
+)
+_SSL_WARNED = False
 
 # FIX #35 — usuario/host SSH parametrizados para el fallback manual
-WAZUH_SSH_USER = os.environ.get("WAZUH_SSH_USER", "tu_usuario")
-WAZUH_SSH_HOST = os.environ.get("WAZUH_SSH_HOST", "TU_MANAGER")
+WAZUH_SSH_USER = os.environ.get("WAZUH_SSH_USER", "analyst")
+WAZUH_SSH_HOST = os.environ.get("WAZUH_SSH_HOST", "wazuh-manager.example.local")
 
-def setup_gemini():
+
+def setup_gemini() -> Any:
+    """Inicializa y devuelve el cliente de Google Gemini con timeout HTTP explícito."""
+    if genai is None or types is None:
+        raise ImportError(
+            "El paquete 'google-genai' no está instalado. Ejecuta: pip install -r requirements.txt"
+        )
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise ValueError("GEMINI_API_KEY no encontrada. Añádela como variable de entorno.")
-    return genai.Client(api_key=api_key)
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_SECONDS * 1000),
+    )
+
 
 def _ssl_context() -> ssl.SSLContext:
-    """FIX #34 — contexto SSL único, configurable via WAZUH_VERIFY_SSL."""
+    """FIX #34 — contexto SSL fail-closed configurable via WAZUH_VERIFY_SSL."""
+    global _SSL_WARNED
     ctx = ssl.create_default_context()
     if not WAZUH_VERIFY_SSL:
+        if not _SSL_WARNED:
+            logger.warning(
+                "WAZUH_VERIFY_SSL está desactivado: la verificación de certificados TLS "
+                "solo debe omitirse en laboratorios aislados."
+            )
+            print(
+                "⚠️  TLS verification desactivada (WAZUH_VERIFY_SSL=false). "
+                "Usar únicamente en laboratorios aislados."
+            )
+            _SSL_WARNED = True
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     return ctx
+
 
 # ==========================================
 # GESTIÓN DE IDs Y METADATA
 # ==========================================
 def contar_reglas_en_xml(xml_text: str) -> int:
+    """Cuenta los bloques `<rule ...>` presentes en un XML de Wazuh."""
     return len(re.findall(r'<rule\s', xml_text))
 
-def cargar_repo() -> dict:
+
+def cargar_repo() -> Dict[str, Any]:
     """Carga el repositorio o lo inicializa si no existe."""
     if not os.path.exists(REPO_PATH):
-        repo = {"last_id": 100000, "rules": []}
+        repo: Dict[str, Any] = {"last_id": 100000, "rules": []}
         # FIX #1 — encoding y ensure_ascii consistentes con guardar_repo()
         guardar_repo(repo)
         return repo
@@ -94,7 +149,8 @@ def cargar_repo() -> dict:
 
     return repo
 
-def guardar_repo(repo: dict):
+
+def guardar_repo(repo: Dict[str, Any]) -> None:
     """
     FIX #32 — escritura atómica (sustituye al lock fcntl del FIX #11).
     El lock anterior era inefectivo: open('w') truncaba el fichero ANTES de
@@ -107,30 +163,50 @@ def guardar_repo(repo: dict):
         json.dump(repo, f, ensure_ascii=False, indent=2)
     os.replace(tmp_path, REPO_PATH)
 
+
+def _limpiar_lock_huerfano(lock_path: str) -> bool:
+    """Comprueba si el lock pertenece a un PID muerto y, en ese caso, lo elimina."""
+    try:
+        with open(lock_path, 'r', encoding='utf-8') as lf:
+            contenido = lf.read().strip()
+        if not contenido:
+            return False
+        pid = int(contenido)
+        os.kill(pid, 0)
+        return False  # El proceso sigue vivo
+    except ProcessLookupError:
+        try:
+            os.remove(lock_path)
+            logger.warning("Eliminado lock huérfano del repositorio: %s", lock_path)
+            return True
+        except FileNotFoundError:
+            return True
+    except (FileNotFoundError, ValueError, PermissionError, OSError):
+        return False
+
+
 @contextlib.contextmanager
-def _bloqueo_repo(timeout: float = 10.0):
+def _bloqueo_repo(timeout: float = 10.0) -> Any:
     """
-    FIX #52 — lock de archivo simple (basado en creación exclusiva O_EXCL)
-    para que dos ejecuciones concurrentes del agente no reserven el mismo
-    ID de Wazuh. reservar_id() calcula el próximo ID libre leyendo el repo
-    en memoria SIN persistir nada; si dos procesos lo llaman a la vez antes
-    de que confirmar_id() escriba el resultado, podrían obtener el mismo ID.
-    Se usa para envolver todo el ciclo reservar → analizar → confirmar/subir
-    de un archivo. Si no se puede obtener el lock en `timeout` segundos, se
-    continúa sin él (mejor que bloquear indefinidamente en un uso normal de
-    un solo analista) pero se avisa por si hay otra instancia corriendo.
+    FIX #52 — lock exclusivo (O_EXCL) con detección de PID huérfano y fallo
+    seguro (fail-closed) para evitar colisiones de IDs entre instancias
+    concurrentes del agente.
     """
     lock_path = REPO_PATH + '.lock'
     inicio = time.time()
-    fd = None
+    fd: Optional[int] = None
     while fd is None:
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            os.write(fd, str(os.getpid()).encode('ascii'))
         except FileExistsError:
+            if _limpiar_lock_huerfano(lock_path):
+                continue
             if time.time() - inicio > timeout:
-                print("⚠️  No se pudo obtener el lock del repositorio "
-                      "(¿otra instancia del agente en curso?). Continuando sin lock.")
-                break
+                raise TimeoutError(
+                    f"No se pudo adquirir el lock del repositorio ({lock_path}) "
+                    f"en {timeout:.1f}s: otra instancia del agente está en curso."
+                )
             time.sleep(0.2)
     try:
         yield
@@ -142,7 +218,8 @@ def _bloqueo_repo(timeout: float = 10.0):
             except FileNotFoundError:
                 pass
 
-def reservar_id(repo: dict) -> int:
+
+def reservar_id(repo: Dict[str, Any]) -> int:
     """
     Devuelve el próximo ID disponible SIN persistirlo.
     FIX #20 — comprueba que el ID no está ya en uso
@@ -157,7 +234,14 @@ def reservar_id(repo: dict) -> int:
         new_id += 1
     return new_id
 
-def confirmar_id(repo: dict, new_id: int, num_reglas: int, nombre_archivo: str, resultado: dict):
+
+def confirmar_id(
+    repo: Dict[str, Any],
+    new_id: int,
+    num_reglas: int,
+    nombre_archivo: str,
+    resultado: Dict[str, Any],
+) -> None:
     """Persiste el ID y metadatos SOLO tras aprobación del usuario."""
     repo['last_id'] = new_id + num_reglas - 1
     if "rules" not in repo:
@@ -187,13 +271,12 @@ def confirmar_id(repo: dict, new_id: int, num_reglas: int, nombre_archivo: str, 
 
     guardar_repo(repo)  # FIX #32 — escritura atómica
 
-def actualizar_estado_regla(repo: dict, id_inicio: int, estado: str):
+
+def actualizar_estado_regla(repo: Dict[str, Any], id_inicio: int, estado: str) -> None:
     """
     FIX #48 — refleja en rules_repo.json si la regla quedó realmente ACTIVA
     en el manager de Wazuh, pendiente de subida manual, o si la subida
-    automática falló. Antes el repo no distinguía estos casos: una entrada
-    con "guardado_local" únicamente significaba que el XML se escribió en
-    pending_review/, sin decir nada sobre si realmente llegó a producción.
+    automática falló.
     Valores esperados: "guardado_local", "activa", "fallida_subida",
     "pendiente_manual", "revision_manual".
     """
@@ -202,6 +285,7 @@ def actualizar_estado_regla(repo: dict, id_inicio: int, estado: str):
             r["estado"] = estado
             break
     guardar_repo(repo)
+
 
 def calcular_hash(nombre_archivo: str) -> str:
     """FIX #23 — SHA-256 del archivo para detectar duplicados aunque se renombre."""
@@ -212,7 +296,8 @@ def calcular_hash(nombre_archivo: str) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-def archivo_ya_analizado(repo: dict, nombre_archivo: str) -> Optional[list]:
+
+def archivo_ya_analizado(repo: Dict[str, Any], nombre_archivo: str) -> Optional[List[Dict[str, Any]]]:
     """
     FIX #12 — devuelve lista de entradas previas con detalles.
     FIX #23 — compara por hash SHA-256 además de por nombre.
@@ -225,10 +310,12 @@ def archivo_ya_analizado(repo: dict, nombre_archivo: str) -> Optional[list]:
     ]
     return previas if previas else None
 
+
 # ==========================================
 # SELECCIÓN DE ARCHIVO CON MENÚ
 # ==========================================
 def seleccionar_archivo() -> Optional[str]:
+    """Muestra un menú interactivo con los informes PDF/TXT disponibles en inputs/."""
     os.makedirs(INPUTS_DIR, exist_ok=True)
     archivos = sorted(
         glob.glob(os.path.join(INPUTS_DIR, '*.pdf')) +
@@ -237,7 +324,7 @@ def seleccionar_archivo() -> Optional[str]:
 
     if not archivos:
         print(f"\n❌ No hay archivos en '{INPUTS_DIR}/'.")
-        print(f"   Coloca archivos PDF o TXT y vuelve a ejecutar.\n")
+        print("   Coloca archivos PDF o TXT y vuelve a ejecutar.\n")
         return None
 
     print(f"\n📂 Archivos disponibles en {INPUTS_DIR}/:")
@@ -245,7 +332,7 @@ def seleccionar_archivo() -> Optional[str]:
         nombre = os.path.basename(f)
         tam = os.path.getsize(f)
         print(f"  [{i}] {nombre}  ({tam:,} bytes)")
-    print(f"  [0] Salir")
+    print("  [0] Salir")
 
     while True:
         # FIX #10 — separar KeyboardInterrupt de ValueError
@@ -264,23 +351,43 @@ def seleccionar_archivo() -> Optional[str]:
         except ValueError:
             print("  Introduce un número válido.")
 
+
 # ==========================================
 # EXTRACCIÓN DE TEXTO
 # ==========================================
 def extraer_texto(nombre_archivo: str) -> str:
+    """Extrae texto desde un informe PDF o TXT aplicando límite de tamaño y caracteres."""
     ruta = os.path.join(INPUTS_DIR, nombre_archivo)
+    tam_bytes = os.path.getsize(ruta)
+    if tam_bytes > MAX_INPUT_BYTES:
+        raise ValueError(
+            f"El archivo '{nombre_archivo}' ({tam_bytes:,} bytes) supera el límite "
+            f"máximo permitido ({MAX_INPUT_BYTES:,} bytes)."
+        )
+
     texto = ""
     if nombre_archivo.lower().endswith('.pdf'):
+        if PdfReader is None:
+            raise ImportError(
+                "El paquete 'pypdf' no está instalado. Ejecuta: pip install -r requirements.txt"
+            )
         reader = PdfReader(ruta)
+        partes: List[str] = []
+        acumulado = 0
         for page in reader.pages:
             # FIX #50 — separador entre páginas: sin él, la última palabra de
             # una página queda pegada a la primera de la siguiente (ej.
             # "...persistencemalware..."), lo que puede confundir al LLM al
             # identificar TTPs o IOCs cerca de un salto de página.
-            texto += (page.extract_text() or "") + "\n"
+            fragmento = (page.extract_text() or "") + "\n"
+            partes.append(fragmento)
+            acumulado += len(fragmento)
+            if acumulado >= MAX_CHARS:
+                break
+        texto = "".join(partes)
     else:
         with open(ruta, 'r', encoding='utf-8') as f:
-            texto = f.read()
+            texto = f.read(MAX_CHARS + 1)
 
     if len(texto) > MAX_CHARS:
         print(f"  ⚠️  Texto truncado a {MAX_CHARS:,} chars (edita MAX_CHARS para más)")
@@ -288,10 +395,12 @@ def extraer_texto(nombre_archivo: str) -> str:
 
     return texto.strip()
 
+
 # ==========================================
 # PARSEO ROBUSTO DE JSON
 # ==========================================
 def parsear_respuesta(texto: str) -> Dict[str, Any]:
+    """Parsea la respuesta JSON de Gemini con fallback defensivo por campos."""
     try:
         return json.loads(texto)
     except json.JSONDecodeError:
@@ -313,7 +422,7 @@ def parsear_respuesta(texto: str) -> Dict[str, Any]:
 
     # FIX #7 — extracción mejorada: soporta valores con comillas internas y objetos/arrays
     print("⚠️ JSON malformado, intentando extracción por campos...")
-    result = {}
+    result: Dict[str, Any] = {}
     for campo in ["os_detectado", "explicacion_tecnica", "sigma_rule", "extracted_iocs"]:
         m = re.search(
             rf'"{campo}"\s*:\s*("(?:[^"\\]|\\.)*"|\{{.*?\}}|\[.*?\])',
@@ -327,7 +436,8 @@ def parsear_respuesta(texto: str) -> Dict[str, Any]:
                 result[campo] = raw_val.strip('"')
     return result if result else {}
 
-def _escapar_caracteres_xml(xml: str) -> "tuple[str, int]":
+
+def _escapar_caracteres_xml(xml: str) -> Tuple[str, int]:
     """
     FIX #55 — repara '<', '>' y '&' sin escapar dentro de las etiquetas hoja
     de Wazuh que suelen contener payloads de ataque copiados literalmente:
@@ -336,25 +446,13 @@ def _escapar_caracteres_xml(xml: str) -> "tuple[str, int]":
     aparezca en su contenido es SIEMPRE texto literal (nunca una etiqueta
     real) y escaparlo como entidad XML (&lt; &gt; &amp;) es seguro.
 
-    Caso real que motivó este fix: una regla para detectar XXE con
-    <url>...(XXE|<!ENTITY)</url> — el '<!ENTITY' literal rompe el parseo
-    XML del fichero COMPLETO (no solo esa regla), perdiendo las demás
-    reglas ya generadas del mismo lote.
-
-    FIX #58 — la primera versión de este fix solo reconocía la etiqueta SIN
-    atributos (ej. "<url>"), así que "<url type=\"pcre2\">...</url>" (con
-    atributo) no se reparaba nunca y el '<' seguía rompiendo el XML. Caso
-    real: <url type="pcre2">/<\\s*script.*?>|...</url> para detectar XSS.
-    Ahora se captura la etiqueta de apertura COMPLETA (con cualquier
-    atributo) y se preserva tal cual en la salida.
-
-    Devuelve (xml_reparado, num_escapes) para poder avisar si se aplicó
-    algún cambio.
+    FIX #58 — preserva la etiqueta de apertura completa (con atributos como
+    type="pcre2"). Devuelve (xml_reparado, num_escapes).
     """
     tags_hoja = ('url', 'regex', 'description', 'srcip', 'id')
     contador = [0]
 
-    def _reparar(match: "re.Match") -> str:
+    def _reparar(match: re.Match) -> str:
         apertura = match.group(1)   # etiqueta de apertura completa, ej. <url type="pcre2">
         tag = match.group(2)        # solo el nombre, ej. "url" (para la etiqueta de cierre)
         contenido = match.group(3)
@@ -370,6 +468,36 @@ def _escapar_caracteres_xml(xml: str) -> "tuple[str, int]":
     xml_reparado = re.sub(patron, _reparar, xml, flags=re.DOTALL)
     return xml_reparado, contador[0]
 
+
+def _refang_xml_con_contexto(xml: str) -> str:
+    """
+    FIX #27 (mejorado) — restaura IOCs defanged (hxxp, [.], [:], [@]) respetando
+    la semántica del campo Wazuh: dentro de <regex>, <field> y <url type="pcre2">
+    convierte '[.]' en '\\.'; en etiquetas literales (OS_Match <url>, <description>)
+    lo convierte en '.' literal para no romper las coincidencias.
+    """
+    xml = xml.replace('hxxps://', 'https://')
+    xml = xml.replace('hxxps', 'https')
+    xml = xml.replace('hxxp://', 'http://')
+    xml = xml.replace('hxxp', 'http')
+    xml = xml.replace('[:]', ':')
+    xml = xml.replace('[@]', '@')
+
+    def _refang_regex_tag(m: re.Match) -> str:
+        return m.group(0).replace('[.]', '\\.')
+
+    xml = re.sub(r'<regex\b[^>]*>.*?</regex>', _refang_regex_tag, xml, flags=re.DOTALL)
+    xml = re.sub(r'<field\b[^>]*>.*?</field>', _refang_regex_tag, xml, flags=re.DOTALL)
+    xml = re.sub(
+        r'<url\b[^>]*\btype=["\']pcre2["\'][^>]*>.*?</url>',
+        _refang_regex_tag,
+        xml,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    xml = xml.replace('[.]', '.')
+    return xml
+
+
 # ==========================================
 # LIMPIEZA Y REPARACIÓN DEL XML
 # ==========================================
@@ -380,7 +508,7 @@ def limpiar_xml(xml_raw: str) -> str:
     FIX #9  — regex más robusta para cabecera XML
     FIX #15 — solo desescapa si parece JSON-stringificado
     FIX #26 — corregir grupo 'auditd' → 'audit'
-    FIX #27 — refang de IOCs defanged (hxxp, [.]) que Gemini copia literalmente
+    FIX #27 — refang de IOCs defanged (hxxp, [.]) respetando el motor de cada etiqueta
     FIX #55 — escapar '<'/'>'/'&' sueltos en url/regex/description (payloads
               tipo XXE/XSS copiados literalmente rompían el XML completo)
     """
@@ -408,16 +536,8 @@ def limpiar_xml(xml_raw: str) -> str:
     # if_group 'auditd' porque ese grupo no existe; el correcto es 'audit').
     xml = re.sub(r'<if_group>\s*auditd\s*</if_group>', '<if_group>audit</if_group>', xml)
 
-    # FIX #27 — refang: los informes CTI traen IOCs "defanged" (hxxp://, [.])
-    # y Gemini a veces los copia tal cual en la <regex>. Ningún log real
-    # contiene 'hxxp://' ni '[.]', así que esas reglas jamás dispararían.
-    xml = xml.replace('hxxps://', 'https://')
-    xml = xml.replace('hxxps', 'https')
-    xml = xml.replace('hxxp://', 'http://')
-    xml = xml.replace('hxxp', 'http')
-    xml = xml.replace('[.]', '\\.')
-    xml = xml.replace('[:]', ':')
-    xml = xml.replace('[@]', '@')
+    # FIX #27 — refang contextual de IOCs defanged (hxxp://, [.])
+    xml = _refang_xml_con_contexto(xml)
 
     # FIX #44 — corregir backslashes (\\) dentro de <regex> para OS_Regex de Wazuh.
     # El motor OS_Regex no soporta \\ como separador; Gemini los genera al copiar
@@ -425,31 +545,25 @@ def limpiar_xml(xml_raw: str) -> str:
     # Se sustituye \\ por "." (comodín de un carácter) SOLO dentro de <regex>,
     # nunca en descripciones ni comentarios donde el \\ puede ser texto válido.
     # El linter (FIX #41) sigue avisando como red de seguridad post-corrección.
-    def _fix_backslash_regex(match):
+    def _fix_backslash_regex(match: re.Match) -> str:
         return match.group(0).replace('\\\\', '.')
     xml = re.sub(r'<regex>.*?</regex>', _fix_backslash_regex, xml, flags=re.DOTALL)
 
     # FIX #55 — escapar '<', '>' y '&' sin escapar dentro de etiquetas hoja
     # (url, regex, description, srcip, id). Gemini copia payloads de ataque
     # literales del informe (ej. '<!ENTITY' para XXE, '<script>' para XSS,
-    # 'a&b') directamente como texto XML sin escapar. Un '<' o '&' suelto
-    # dentro del contenido de un elemento rompe el parseo del XML COMPLETO
-    # (ET.fromstring falla con "not well-formed"), perdiendo TODAS las
-    # reglas del lote — no solo la regla con el payload problemático. Estas
-    # etiquetas son siempre texto plano en el esquema de Wazuh (nunca tienen
-    # hijos), así que cualquier '<'/'>' dentro es necesariamente literal, no
-    # una etiqueta real: escaparlo es siempre seguro.
+    # 'a&b') directamente como texto XML sin escapar.
     xml, _n_escapes = _escapar_caracteres_xml(xml)
     if _n_escapes:
         print(f"⚠️  XML reparado: escapados {_n_escapes} caracter(es) '<'/'>'/'&' "
-              f"sueltos dentro de url/regex/description (payload literal del informe).")
+              "sueltos dentro de url/regex/description (payload literal del informe).")
 
     # FIX #66 — el mismo problema de backslash del FIX #44 aparece también
     # dentro de <field name="...">...</field> (ej: HKCU\\Software\\Microsoft
     # en un field de registro Windows), donde el FIX #44 no llegaba porque
     # solo cubría <regex>. Se aplica la misma corrección al contenido del
     # <field>, sin tocar el atributo name=.
-    def _fix_backslash_field(match):
+    def _fix_backslash_field(match: re.Match) -> str:
         apertura, cuerpo, cierre = match.group(1), match.group(2), match.group(3)
         return apertura + cuerpo.replace('\\\\', '.') + cierre
     xml = re.sub(r'(<field\s+name="[^"]*">)(.*?)(</field>)',
@@ -457,19 +571,9 @@ def limpiar_xml(xml_raw: str) -> str:
 
     # FIX #66 — grupos Sysmon: eventos 1-9 SIN guion bajo, eventos 10-26 CON
     # guion bajo (0595-win-sysmon_rules.xml del ruleset oficial de Wazuh).
-    # "sysmon_event11" carga sin error pero Wazuh la ignora en silencio porque
-    # ese grupo no existe — mismo patrón que auditd/audit (FIX #26). Detectado
-    # en la validación del 19-jul-2026: 8 de 17 reglas Windows cargaban pero
-    # nunca disparaban por este motivo. Solo se corrigen eventos 10-26;
-    # sysmon_event1..9 ya son correctos tal cual y no se tocan.
     xml = re.sub(r'sysmon_event(1[0-9]|2[0-6])\b', r'sysmon_event_\1', xml)
 
     # FIX #66 — nombres de campo Sysmon nativos → win.eventdata.* de Wazuh.
-    # Gemini a veces usa los nombres crudos del XML de Sysmon (TargetObject,
-    # Image, CommandLine, QueryName, NewValue) en lugar de los que expone el
-    # decoder de Wazuh. "NewValue" ni siquiera existe: el valor de un cambio
-    # de registro se llama win.eventdata.details. Corrección determinista
-    # sobre el atributo name= de <field>, sin tocar el contenido del patrón.
     _CAMPOS_SYSMON_A_WAZUH = {
         'TargetObject':    'win.eventdata.targetObject',
         'NewValue':        'win.eventdata.details',
@@ -506,29 +610,69 @@ def limpiar_xml(xml_raw: str) -> str:
 
     return xml.strip()
 
+
 def validar_y_corregir_ids(xml_limpio: str, wazuh_id: int) -> str:
-    """FIX #4 — valida y corrige los IDs del XML si Gemini no obedeció."""
-    ids_encontrados = [int(i) for i in re.findall(r'<rule\s+id="(\d+)"', xml_limpio)]
+    """
+    FIX #4 (endurecido) — valida y corrige los IDs de `<rule ...>` sin depender
+    del orden de atributos ni del tipo de comillas, y remapea referencias
+    internas `<if_matched_sid>` que apunten a reglas renumeradas del mismo lote.
+    """
+    patron_rule = re.compile(r'<rule\b([^>]*)>')
+    patron_id_attr = re.compile(r'(\bid=)(["\'])(\d+)\2')
+
+    ids_encontrados: List[int] = []
+    for m_rule in patron_rule.finditer(xml_limpio):
+        m_id = patron_id_attr.search(m_rule.group(1))
+        if m_id:
+            ids_encontrados.append(int(m_id.group(3)))
+
     if not ids_encontrados:
         return xml_limpio
+
     ids_esperados = list(range(wazuh_id, wazuh_id + len(ids_encontrados)))
-    if ids_encontrados != ids_esperados:
-        print(f"⚠️  IDs en XML {ids_encontrados} != reservados {ids_esperados}. Corrigiendo...")
-        contador = [wazuh_id]
-        def reemplazar(m):
-            id_correcto = contador[0]
-            contador[0] += 1
-            return f'<rule id="{id_correcto}"'
-        xml_limpio = re.sub(r'<rule\s+id="\d+"', reemplazar, xml_limpio)
-    return xml_limpio
+    if ids_encontrados == ids_esperados:
+        return xml_limpio
+
+    print(f"⚠️  IDs en XML {ids_encontrados} != reservados {ids_esperados}. Corrigiendo...")
+    contador = [wazuh_id]
+    id_map: Dict[str, str] = {}
+
+    def _reemplazar_rule_tag(m_rule: re.Match) -> str:
+        attrs = m_rule.group(1)
+        m_id = patron_id_attr.search(attrs)
+        if not m_id:
+            return m_rule.group(0)
+        old_id = m_id.group(3)
+        new_id = str(contador[0])
+        contador[0] += 1
+        id_map.setdefault(old_id, new_id)
+        nuevos_attrs = patron_id_attr.sub(rf'\g<1>\g<2>{new_id}\g<2>', attrs, count=1)
+        return f"<rule{nuevos_attrs}>"
+
+    xml_corregido = patron_rule.sub(_reemplazar_rule_tag, xml_limpio)
+
+    def _remap_if_matched_sid(m_sid: re.Match) -> str:
+        sid_val = m_sid.group(1).strip()
+        nuevo_sid = id_map.get(sid_val, sid_val)
+        return f"<if_matched_sid>{nuevo_sid}</if_matched_sid>"
+
+    xml_corregido = re.sub(
+        r'<if_matched_sid>\s*(\d+)\s*</if_matched_sid>',
+        _remap_if_matched_sid,
+        xml_corregido,
+    )
+    return xml_corregido
+
 
 def validar_xml_localmente(xml_limpio: str) -> bool:
     """
     FIX #28 (parte 1) — valida que el XML está bien formado ANTES de guardarlo
-    o subirlo al manager. Un XML malformado subido + restart podría dejar el
-    wazuh-manager sin arrancar. Se envuelve en <root> porque un fichero de
-    reglas Wazuh puede contener varios <group> hermanos (sin raíz única).
+    o subirlo al manager, rechazando declaraciones DTD/ENTITY (prevención XXE /
+    Billion Laughs) incluso si no está disponible defusedxml.
     """
+    if re.search(r'<!(?:DOCTYPE|ENTITY)\b', xml_limpio, re.IGNORECASE):
+        print("❌ XML rechazado (validación local): declaración <!DOCTYPE>/<!ENTITY> no permitida.")
+        return False
     try:
         ET.fromstring(f"<root>{xml_limpio}</root>")
         return True
@@ -536,76 +680,68 @@ def validar_xml_localmente(xml_limpio: str) -> bool:
         print(f"❌ XML malformado (validación local): {e}")
         return False
 
+
 def validar_sigma_localmente(sigma_text: str) -> Optional[str]:
     """
-    FIX #49 — valida que la regla Sigma es YAML parseable, con el mismo
-    espíritu que validar_xml_localmente() para el XML de Wazuh. Antes solo
-    se le pedía al prompt que generase "YAML válido", sin ninguna
-    verificación local: un YAML roto llegaba tal cual a la pantalla de
-    aprobación sin ningún aviso.
-    Devuelve None si es válida (o si pyyaml no está instalado, para no
-    bloquear el flujo por una dependencia opcional), o un mensaje de error
-    describiendo el problema si el YAML no parsea.
+    FIX #49 (endurecido) — valida que la regla Sigma es YAML parseable,
+    representa un mapeo válido con los campos mínimos de especificación Sigma
+    (`title`, `logsource`, `detection.condition`) y no contiene `pass`.
     """
-    if not _YAML_DISPONIBLE:
-        return None
     if not sigma_text or sigma_text == "N/A":
         return None
+    if not _YAML_DISPONIBLE:
+        msg = (
+            "PyYAML no está instalado — se omite la validación local de la regla Sigma. "
+            "Instálalo con: pip install PyYAML"
+        )
+        logger.warning(msg)
+        print(f"⚠️  {msg}")
+        return None
     try:
-        yaml.safe_load(sigma_text)
+        parsed = yaml.safe_load(sigma_text)
     except yaml.YAMLError as e:
         return str(e)
 
-    # FIX #61 — el prompt ya PROHÍBE explícitamente la palabra 'pass' como
-    # placeholder (no existe en Sigma), pero Gemini la ha colado igualmente
-    # como valor de una selección (ej. "selection_x:\n    pass"). El YAML
-    # sigue siendo válido (parsea bien) pero esa selección es basura sin
-    # sentido en términos de Sigma. Se detecta aparte porque yaml.safe_load
-    # no la considera un error.
+    if not isinstance(parsed, dict):
+        return "la regla Sigma debe ser un diccionario YAML válido (clave: valor)."
+
+    faltantes = [campo for campo in ("title", "logsource", "detection") if campo not in parsed]
+    if faltantes:
+        return f"faltan campos obligatorios en Sigma: {', '.join(faltantes)}."
+
+    detection = parsed.get("detection")
+    if not isinstance(detection, dict) or "condition" not in detection:
+        return "el bloque 'detection' debe ser un mapa YAML con la clave 'condition'."
+
+    # FIX #61 — prohibir placeholder 'pass'
     if re.search(r'^\s*pass\s*$', sigma_text, re.MULTILINE):
         return ("contiene la palabra 'pass' como valor de una selección "
                 "(prohibido — no existe en Sigma, es un placeholder sin "
                 "sentido; esa selección no aporta ninguna detección real)")
     return None
 
-# FIX #47 — avisos del linter que se consideran "críticos": o bien rompen el
-# manager de Wazuh (sintaxis inválida, el fichero completo es rechazado) o
-# hacen que la regla NUNCA dispare / dispare con todo (queda completamente
-# inútil aunque el manager la acepte sin problema). Se usa tanto para forzar
-# la regeneración automática del XML en analyze_report() como para decidir,
-# en el modo --auto, si una regla puede subirse sin intervención humana.
-# Antes solo se consideraban críticos los avisos que rompen el manager; los
-# que dejan una regla inútil (syscall con nombre, oldmode/newmode, IOCs
-# defanged sin refanguear, regex catch-all) solo se mostraban en pantalla
-# sin forzar ni bloquear nada.
+
+# FIX #47 — avisos del linter que se consideran "críticos"
 AVISOS_CRITICOS = (
     'RECHAZA el fichero',          # sintaxis inválida — el manager no arranca
     'NO disparará',                # la regla nunca coincidirá con un log real
     'falsos positivos masivos',    # regex catch-all — dispara con todo
+    'bloqueado por seguridad',     # tampering / prompt injection (overwrite, level=0, ID reservado)
 )
 
+
 def es_aviso_critico(aviso: str) -> bool:
-    """
-    FIX #58 — comparación insensible a mayúsculas/minúsculas contra
-    AVISOS_CRITICOS. Antes la comparación era literal (case-sensitive) y un
-    aviso nuevo escrito como "Falsos positivos masivos" (con mayúscula) no
-    coincidía con 'falsos positivos masivos' de la tupla, quedando como
-    aviso "info" en vez de crítico sin que nadie se diera cuenta. Centralizar
-    la comparación aquí evita que este error se repita cada vez que se añade
-    un aviso nuevo.
-    """
+    """FIX #58 — comparación case-insensitive contra AVISOS_CRITICOS."""
     aviso_low = aviso.lower()
     return any(c.lower() in aviso_low for c in AVISOS_CRITICOS)
 
-def lint_reglas(xml_limpio: str) -> list:
+
+def lint_reglas(xml_limpio: str) -> List[str]:
     """
-    FIX #37 — linter local (0 llamadas a Gemini) que detecta patrones que
-    harian que una regla NUNCA dispare o dispare mal. No bloquea: devuelve
-    avisos para que el humano decida con informacion en la aprobacion.
-    Origen: reglas reales generadas por el LLM con formatos de log alucinados
-    (syscall=execve en vez de syscall=59, campos oldmode=/newmode= inexistentes).
+    FIX #37 — linter local (0 llamadas a Gemini) que detecta patrones de fallo
+    sintáctico, errores semánticos de Wazuh y manipulaciones peligrosas de reglas.
     """
-    avisos = []
+    avisos: List[str] = []
     bloques = re.findall(r'<rule\s+[^>]*>.*?</rule>', xml_limpio, re.DOTALL)
 
     # FIX #70 — recopilar TODOS los nombres de <group> asignados a alguna regla
@@ -618,7 +754,7 @@ def lint_reglas(xml_limpio: str) -> list:
             grupos_definidos.update(g.strip() for g in _m_grp_def.group(1).split(',') if g.strip())
 
     for bloque in bloques:
-        m_id = re.search(r'<rule\s+id="(\d+)"', bloque)
+        m_id = re.search(r'<rule\b[^>]*?\bid=["\'](\d+)["\']', bloque)
         rid = m_id.group(1) if m_id else "?"
 
         # 1. syscall con nombre en vez de numero → la regla no disparara jamas
@@ -907,10 +1043,30 @@ def lint_reglas(xml_limpio: str) -> list:
                               f"compuesta nunca disparará. Añade '{grupo_ref}' al <group> de "
                               f"la regla padre correspondiente, o corrige el nombre.")
 
+        # 19. Controles de seguridad (prevención de Indirect Prompt Injection / tampering)
+        m_rule_tag = re.match(r'<rule\b([^>]*)>', bloque)
+        attrs_rule = m_rule_tag.group(1) if m_rule_tag else ""
+        if re.search(r'\boverwrite\s*=\s*["\']yes["\']', attrs_rule, re.IGNORECASE):
+            avisos.append(
+                f"Regla {rid}: incluye overwrite=\"yes\" — bloqueado por seguridad "
+                "(riesgo de sobrescritura de reglas base de Wazuh)."
+            )
+        if re.search(r'\blevel\s*=\s*["\']0["\']', attrs_rule, re.IGNORECASE):
+            avisos.append(
+                f"Regla {rid}: establece level=\"0\" — bloqueado por seguridad "
+                "(riesgo de supresión silenciosa de alertas)."
+            )
+        if m_id and int(m_id.group(1)) < 100000:
+            avisos.append(
+                f"Regla {rid}: ID fuera del rango personalizado de Wazuh (>= 100000) "
+                "— bloqueado por seguridad."
+            )
+
     return avisos
 
 
-def guardar_xml_wazuh(resultado: dict, new_id: int, nombre_archivo: str) -> int:
+def guardar_xml_wazuh(resultado: Dict[str, Any], new_id: int, nombre_archivo: str) -> int:
+    """Limpia, normaliza IDs, valida XML localmente y guarda el fichero en PENDING_DIR."""
     xml_raw = resultado.get("wazuh_rule_xml", "")
 
     if not xml_raw:
@@ -937,6 +1093,7 @@ def guardar_xml_wazuh(resultado: dict, new_id: int, nombre_archivo: str) -> int:
 
     print(f"📄 XML guardado en {xml_path} ({num_reglas} regla(s))")
     return num_reglas
+
 
 # ==========================================
 # LLAMADA BASE A GEMINI
@@ -973,25 +1130,28 @@ ANALYSIS_SCHEMA = {
     "required": ["os_detectado", "explicacion_tecnica", "sigma_rule", "extracted_iocs"]
 }
 
-def _gemini(client, prompt: str, json_mode: bool = False,
-            schema: Optional[dict] = None,
-            max_retries: int = 4, base_delay: float = 10.0) -> str:
+
+def _gemini(
+    client: Any,
+    prompt: str,
+    json_mode: bool = False,
+    schema: Optional[Dict[str, Any]] = None,
+    max_retries: int = 4,
+    base_delay: float = 10.0,
+) -> str:
     """
     FIX #3  — maneja response.text == None.
     FIX #21 — retry automático con backoff exponencial para errores 503/429.
     FIX #31 — soporta response_schema para salida estructurada garantizada.
-    FIX #65 — extiende el FIX #51: en vez de solo avisar de un truncamiento por
-    max_output_tokens, sube el límite (8192→16384, confirmado insuficiente con
-    3_APK.txt en la validación del 19-jul-2026) y reintenta automáticamente la
-    llamada cuando el truncamiento persiste, en vez de devolver texto cortado.
+    FIX #65 — reintenta automáticamente ante truncamiento por max_output_tokens.
     """
-    config_args = {"temperature": 0.1, "max_output_tokens": 16384}
+    config_args: Dict[str, Any] = {"temperature": 0.1, "max_output_tokens": 16384}
     if json_mode:
         config_args["response_mime_type"] = "application/json"
         if schema:
             config_args["response_schema"] = schema
 
-    ultimo_error = None
+    ultimo_error: Optional[Exception] = None
     for intento in range(max_retries):
         try:
             response = client.models.generate_content(
@@ -1002,11 +1162,7 @@ def _gemini(client, prompt: str, json_mode: bool = False,
             if response.text is None:
                 raise ValueError("Gemini devolvió respuesta vacía (posible bloqueo por safety filters)")
 
-            # FIX #51 — detectar truncamiento por max_output_tokens.
-            # FIX #65 — ya no solo se avisa: se reintenta automáticamente (la
-            # llamada es determinista con temperature=0.1, así que un reintento
-            # con el límite ya subido suele bastar). Solo tras agotar los
-            # reintentos se acepta el texto parcial, avisando explícitamente.
+            # FIX #51 / #65 — detectar truncamiento por max_output_tokens.
             truncado = False
             try:
                 finish_reason = str(response.candidates[0].finish_reason)
@@ -1021,15 +1177,25 @@ def _gemini(client, prompt: str, json_mode: bool = False,
                     continue
                 print(f"  ⚠️  Respuesta truncada por max_output_tokens tras "
                       f"{max_retries} intentos — se usa el texto parcial "
-                      f"(el JSON/XML puede quedar incompleto; la validación "
-                      f"posterior debería detectarlo).")
+                      "(el JSON/XML puede quedar incompleto; la validación "
+                      "posterior debería detectarlo).")
 
             return response.text
 
         except Exception as e:
             ultimo_error = e
             msg = str(e)
-            es_transitorio = any(cod in msg for cod in ["503", "429", "UNAVAILABLE", "high demand", "Resource has been exhausted", "RESOURCE_EXHAUSTED"])
+            es_transitorio = any(
+                cod in msg
+                for cod in [
+                    "503",
+                    "429",
+                    "UNAVAILABLE",
+                    "high demand",
+                    "Resource has been exhausted",
+                    "RESOURCE_EXHAUSTED",
+                ]
+            )
 
             if not es_transitorio or intento == max_retries - 1:
                 raise
@@ -1039,21 +1205,32 @@ def _gemini(client, prompt: str, json_mode: bool = False,
                   f"Reintentando en {espera:.0f}s...")
             time.sleep(espera)
 
-    raise ultimo_error
+    if ultimo_error is not None:
+        raise ultimo_error
+    raise RuntimeError("Fallo inesperado en _gemini sin excepción capturada.")
+
 
 def es_error_de_cuota(e: Exception) -> bool:
     """
     FIX #33 — detección correcta del error de cuota con el SDK google-genai.
-    (El FIX #19 usaba google.api_core.exceptions.ResourceExhausted, que es del
-    SDK antiguo google-generativeai y nunca matcheaba con google-genai.)
+    Comprueba primero el código HTTP estructurado si la excepción lo expone.
     """
+    codigo = getattr(e, "code", None) or getattr(e, "status_code", None)
+    if codigo == 429:
+        return True
     msg = str(e)
-    return '429' in msg or 'RESOURCE_EXHAUSTED' in msg or 'quota' in msg.lower()
+    return (
+        'RESOURCE_EXHAUSTED' in msg
+        or 'quota' in msg.lower()
+        or bool(re.search(r'\b429\b', msg))
+    )
+
 
 # ==========================================
 # INSTRUCCIÓN DE OS PARA EL PROMPT XML
 # ==========================================
 def _os_instruccion(os_objetivo: str) -> str:
+    """Devuelve las instrucciones de grupos, decoders y formatos reales según el perfil objetivo."""
     if os_objetivo == "linux":
         # FIX #36 — chuleta de formatos de log REALES para evitar que el LLM
         # alucine campos inexistentes (syscall=execve, oldmode=, newmode=...)
@@ -1103,9 +1280,9 @@ audit (linea real de /var/log/audit/audit.log):
     Ejemplo MAL:  <regex>type=SYSCALL.*syscall=execve.*</regex>
 
 sshd (lineas reales de /var/log/auth.log):
-  Failed password for root from 192.168.1.10 port 54321 ssh2
-  Failed password for invalid user admin from 192.168.1.10 port 54321 ssh2
-  Accepted password for root from 192.168.1.10 port 54322 ssh2
+  Failed password for root from 198.51.100.10 port 54321 ssh2
+  Failed password for invalid user admin from 198.51.100.10 port 54321 ssh2
+  Accepted password for root from 198.51.100.10 port 54322 ssh2
 
 syscheck (FIM): la alerta contiene la ruta del fichero; usa <regex> sobre
   la ruta (ej: <regex>\\/etc\\/crontab</regex>) — es la fuente mas fiable.
@@ -1117,9 +1294,6 @@ Campo <group> debe incluir "linux," """
         # FIX #54 — chuleta de campos REALES del decoder oficial de Wazuh
         # "web-accesslog" (decoders/0375-web-accesslog_decoders.xml) y de las
         # reglas base "web,accesslog," (rules/0245-web_rules.xml, rule 31100).
-        # Verificado contra el ruleset oficial de wazuh/wazuh-ruleset — antes
-        # este caso ni existía y se generaban reglas sobre audit/syscheck que
-        # no tienen nada que ver con un log de acceso web.
         return """OS OBJETIVO: SERVIDOR WEB (Apache / Nginx / IIS — logs de acceso HTTP)
 Usa como padre <if_sid>31100</if_sid> — la regla base oficial de Wazuh para
 logs de acceso web (grupo "web,accesslog,"). NUNCA <if_group>audit</if_group>,
@@ -1134,7 +1308,7 @@ CAMPOS REALES que decodifica Wazuh de un log de acceso combinado/NCSA
   id         → código de estado HTTP, como texto (ej. "404", "200", "500")
 
 FORMATO DE LOG REAL que ve el decoder (línea de acceso típica):
-  10.11.12.13 - - [18/Oct/2010:10:48:55 -0500] "GET /../../etc/passwd HTTP/1.1" 404 345 "-" "Mozilla/4.0"
+  203.0.113.13 - - [18/Oct/2010:10:48:55 -0500] "GET /../../etc/passwd HTTP/1.1" 404 345 "-" "Mozilla/4.0"
 
 SINTAXIS CORRECTA — usa las etiquetas NATIVAS de estos campos, NO <field name="...">:
   <url>patron1|patron2</url>   ← matchea la ruta/query (pipe "|" = O; sin regex)
@@ -1326,7 +1500,7 @@ def _sanitizar_informe(texto: str) -> str:
     """
     return re.sub(r'</?INFORME>', '', texto, flags=re.IGNORECASE)
 
-def analyze_report(client, report_text: str, wazuh_id: int) -> Dict[str, Any]:
+def analyze_report(client: Any, report_text: str, wazuh_id: int) -> Dict[str, Any]:
     """
     FIX #30 — la detección de OS se fusiona en la llamada de análisis:
     2 llamadas por informe en vez de 3. Con la cuota gratuita de 20/día
@@ -1620,7 +1794,7 @@ FORMATO — empieza con <group>, SIN cabecera <?xml?>:
             xml_final = ""
             break
 
-        xml_limpio_previo = limpiar_xml(xml_text)
+        xml_limpio_previo = validar_y_corregir_ids(limpiar_xml(xml_text), wazuh_id)
         avisos_criticos = [
             a for a in lint_reglas(xml_limpio_previo)
             if es_aviso_critico(a)
@@ -1638,7 +1812,7 @@ FORMATO — empieza con <group>, SIN cabecera <?xml?>:
             print(f"     • {a[:100]}")
 
         if intento < MAX_INTENTOS_XML:
-            print(f"  🔄 Regenerando XML con instrucciones reforzadas...")
+            print("  🔄 Regenerando XML con instrucciones reforzadas...")
             # Añadir recordatorio explícito al prompt para el siguiente intento
             prompt_xml_reforzado = (
                 "RECORDATORIO CRÍTICO ANTES DE GENERAR:\n"
@@ -1648,16 +1822,18 @@ FORMATO — empieza con <group>, SIN cabecera <?xml?>:
                 "- PROHIBIDO combinar <field> y <regex> en la misma regla\n"
                 "- PROHIBIDO <field name=\"win.system.eventID\"> — el <if_group> ya filtra "
                 "por evento, ese field es SIEMPRE redundante y si va junto a un <regex> "
-                "rompe el manager (es un caso concreto de la prohibición anterior)\n\n"
+                "rompe el manager (es un caso concreto de la prohibición anterior)\n"
+                "- PROHIBIDO overwrite=\"yes\", level=\"0\" o IDs < 100000 en <rule>\n\n"
             ) + prompt_xml
             prompt_xml = prompt_xml_reforzado
         else:
-            print(f"  ⚠️  Máximo de intentos alcanzado. El analista revisará "
-                  f"los avisos del linter en el punto de aprobación.")
+            print("  ⚠️  Máximo de intentos alcanzado. El analista revisará "
+                  "los avisos del linter en el punto de aprobación.")
             xml_final = xml_text  # guardar igual para revisión humana
 
     resultado["wazuh_rule_xml"] = xml_final
     return resultado
+
 
 # ==========================================
 # FIX #24 — INTEGRACIÓN API REST WAZUH
@@ -1667,45 +1843,38 @@ def _wazuh_token() -> Optional[str]:
     """Obtiene JWT token de la API REST de Wazuh."""
     if not WAZUH_API_PASS:
         return None
+    base_url = WAZUH_API_URL.rstrip("/")
     try:
-        import base64
         ctx = _ssl_context()
         credenciales = base64.b64encode(f"{WAZUH_API_USER}:{WAZUH_API_PASS}".encode()).decode()
         req = urllib.request.Request(
-            f"{WAZUH_API_URL}/security/user/authenticate",
+            f"{base_url}/security/user/authenticate",
             method="GET",
             headers={"Authorization": f"Basic {credenciales}"}
         )
         with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
             data = json.loads(resp.read().decode())
             return data["data"]["token"]
-    except Exception as e:
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, KeyError, json.JSONDecodeError) as e:
         print(f"  ⚠️  No se pudo obtener token Wazuh: {e}")
         return None
 
 
-def _validar_config_manager(token: str, ctx) -> bool:
+def _validar_config_manager(token: str, ctx: ssl.SSLContext) -> bool:
     """
     FIX #28 (parte 2) — pide al propio manager que valide su configuración
-    (incluida la regla recién subida) ANTES de reiniciar. Evita reiniciar
-    con una regla que Wazuh no puede cargar y dejar el manager caído.
-    Endpoint: GET /manager/configuration/validation
-
-    FIX #40 — parseo correcto de la respuesta. En Wazuh 4.13.1 el estado viene
-    en data.affected_items[0].status (no en data.status), y el campo de nivel
-    superior "error": 0 ya indica que la validación fue correcta. La versión
-    anterior leía data.status (inexistente) y hacía rollback de reglas VÁLIDAS.
+    (incluida la regla recién subida) ANTES de reiniciar.
+    Endpoint: GET /manager/configuration/validation (FIX #40).
     """
+    base_url = WAZUH_API_URL.rstrip("/")
     try:
         req = urllib.request.Request(
-            f"{WAZUH_API_URL}/manager/configuration/validation",
+            f"{base_url}/manager/configuration/validation",
             headers={"Authorization": f"Bearer {token}"}
         )
         with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
             data = json.loads(resp.read().decode())
 
-        # La API devuelve error=0 y affected_items[].status="OK" cuando la
-        # configuración es válida; total_failed_items>0 cuando hay errores.
         d = data.get("data", {})
         if data.get("error", 1) != 0:
             print(f"  ❌ El manager rechaza la configuración: {data}")
@@ -1715,26 +1884,26 @@ def _validar_config_manager(token: str, ctx) -> bool:
             return False
 
         items = d.get("affected_items", [])
-        # Válido si algún affected_item reporta status OK, o si no hay fallos.
         for it in items:
             if str(it.get("status", "")).upper() == "OK":
                 return True
-        # Sin items pero sin fallos declarados → tratamos como válido.
         if not items and d.get("total_failed_items", 0) == 0:
             return True
 
         print(f"  ❌ Estado de validación inesperado: {data}")
         return False
-    except Exception as e:
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, json.JSONDecodeError) as e:
         print(f"  ⚠️  No se pudo validar la configuración: {e}")
         return False
 
 
-def _borrar_regla_manager(token: str, ctx, nombre_xml: str) -> bool:
-    """FIX #28 (rollback) — elimina del manager una regla que no valida."""
+def _borrar_regla_manager(token: str, ctx: ssl.SSLContext, nombre_xml: str) -> bool:
+    """FIX #28 (rollback) — elimina del manager una regla que falla validación o subida."""
+    base_url = WAZUH_API_URL.rstrip("/")
+    safe_nombre = urllib.parse.quote(nombre_xml, safe="")
     try:
         req = urllib.request.Request(
-            f"{WAZUH_API_URL}/rules/files/{nombre_xml}",
+            f"{base_url}/rules/files/{safe_nombre}",
             method="DELETE",
             headers={"Authorization": f"Bearer {token}"}
         )
@@ -1745,70 +1914,61 @@ def _borrar_regla_manager(token: str, ctx, nombre_xml: str) -> bool:
                 return True
             print(f"  ⚠️  No se pudo hacer rollback: {data}")
             return False
-    except Exception as e:
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, json.JSONDecodeError) as e:
         print(f"  ⚠️  Error en rollback: {e}")
         return False
 
 
-def verificar_regla_activa(token: str, ctx, rule_id: int, timeout: int = 90) -> bool:
+def verificar_regla_activa(
+    token: str,
+    ctx: ssl.SSLContext,
+    rule_id: Union[int, List[int]],
+    timeout: int = 90,
+) -> bool:
     """
-    FIX #29 — tras el restart, confirma que la regla está realmente cargada
-    en el manager consultando GET /rules?rule_ids={id}. Cierra el ciclo
-    completo del agente: generar → aprobar → subir → validar → ACTIVA.
+    FIX #29 — tras el restart, confirma que todas las reglas esperadas están
+    realmente cargadas en el manager consultando GET /rules?rule_ids=...
+    Falla inmediatamente ante errores no transitorios (HTTP 401/403).
     """
+    rule_ids = [rule_id] if isinstance(rule_id, int) else list(rule_id)
+    if not rule_ids:
+        return False
+    rule_ids_param = ",".join(str(r) for r in rule_ids)
+    base_url = WAZUH_API_URL.rstrip("/")
     inicio = time.time()
-    print(f"  ⏳ Esperando a que el manager reinicie y cargue la regla {rule_id}...")
+    print(f"  ⏳ Esperando a que el manager reinicie y cargue la(s) regla(s) {rule_ids_param}...")
     while time.time() - inicio < timeout:
         time.sleep(5)
         try:
             req = urllib.request.Request(
-                f"{WAZUH_API_URL}/rules?rule_ids={rule_id}",
+                f"{base_url}/rules?rule_ids={rule_ids_param}",
                 headers={"Authorization": f"Bearer {token}"}
             )
             with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
                 data = json.loads(resp.read().decode())
-                if data.get("data", {}).get("total_affected_items", 0) > 0:
+                if data.get("data", {}).get("total_affected_items", 0) >= len(rule_ids):
                     return True
-        except Exception:
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                print(f"  ❌ Error de autorización ({e.code}) verificando regla activa.")
+                return False
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, json.JSONDecodeError):
             pass  # el manager aún está reiniciando; seguimos esperando
     return False
 
 
-def subir_regla_wazuh_api(xml_path: str, nombre_xml: str, rule_id: int,
-                           avisos_criticos_previos: Optional[list] = None) -> bool:
+def subir_regla_wazuh_api(
+    xml_path: str,
+    nombre_xml: str,
+    rule_id: Union[int, List[int]],
+    avisos_criticos_previos: Optional[List[str]] = None,
+) -> bool:
     """
     FIX #24 — Sube el XML al manager via API REST.
     FIX #28 — valida la configuración ANTES de reiniciar (con rollback si falla).
-    FIX #29 — verifica que la regla queda activa DESPUÉS de reiniciar.
-    FIX #43 — rollback en TODOS los caminos de fallo del PUT, no solo en la validación.
-    FIX #68 — 'avisos_criticos_previos' (los del linter, calculados ANTES de llamar
-    aquí) permite distinguir un 1113 genuinamente "ruido de la API" (FIX #59) de un
-    1113 causado por un fallo YA CONOCIDO por el linter. Antes el mensaje de
-    "falso positivo" del FIX #59 se mostraba siempre que el texto del error
-    contenía "1113", incluso cuando el propio linter había avisado minutos antes
-    de que la tanda tenía fallos que "RECHAZAN el fichero entero" — dando al
-    analista una falsa sensación de seguridad justo cuando el fallo SÍ era real
-    (caso real: 9 de 11 reglas con <field>+<regex> combinados, ver informe
-    BlackNet/TRK25 del 20-jul-2026). Ahora solo se atribuye a ruido de la API si
-    NO había avisos críticos previos; si los había, se remite a ellos en vez de
-    sugerir que es inofensivo.
-
-    Bug anterior: cuando el PUT devolvía error 1113 (u otro error en el cuerpo JSON)
-    o lanzaba HTTPError, el fichero quedaba escrito en /var/ossec/etc/rules/ aunque
-    el agente reportara fallo — un "landmine" que impedía arrancar el manager en el
-    siguiente reinicio. El rollback (DELETE) solo se ejecutaba en el paso 2
-    (validación de config), nunca cuando el propio PUT fallaba.
-
-    Causa de fondo: ET.fromstring (validación local Python) es más laxo que el parser
-    real de Wazuh; cosas que pasan la validación local pueden ser rechazadas en disco.
-
-    Flujo corregido:
-      1. PUT /rules/files/{filename}            → sube el XML
-         Si KO → DELETE inmediato + abortar (FIX #43)
-      2. GET /manager/configuration/validation  → valida semánticamente
-         Si KO → DELETE + abortar (FIX #28 original)
-      3. PUT /manager/restart                   → aplica la regla
-      4. GET /rules?rule_ids={id}               → confirma que está activa
+    FIX #29 — verifica que la(s) regla(s) quedan activas DESPUÉS de reiniciar.
+    FIX #43 — rollback en TODOS los caminos de fallo (PUT, validación y restart).
+    FIX #68 — distingue ruido 1113 de la API de fallos críticos ya detectados por el linter.
     """
     avisos_criticos_previos = avisos_criticos_previos or []
     token = _wazuh_token()
@@ -1816,6 +1976,8 @@ def subir_regla_wazuh_api(xml_path: str, nombre_xml: str, rule_id: int,
         return False
 
     ctx = _ssl_context()
+    base_url = WAZUH_API_URL.rstrip("/")
+    safe_nombre = urllib.parse.quote(nombre_xml, safe="")
 
     # 1. Subir el XML
     subida_ok = False
@@ -1824,7 +1986,7 @@ def subir_regla_wazuh_api(xml_path: str, nombre_xml: str, rule_id: int,
             xml_bytes = f.read()
         # overwrite=true — permite re-subir una regla ya existente (idempotente)
         req = urllib.request.Request(
-            f"{WAZUH_API_URL}/rules/files/{nombre_xml}?overwrite=true",
+            f"{base_url}/rules/files/{safe_nombre}?overwrite=true",
             data=xml_bytes,
             method="PUT",
             headers={
@@ -1836,84 +1998,60 @@ def subir_regla_wazuh_api(xml_path: str, nombre_xml: str, rule_id: int,
             resultado = json.loads(resp.read().decode())
             if resultado.get("error", 1) != 0:
                 # FIX #43 — el PUT reportó error en el cuerpo (ej: 1113).
-                # Wazuh puede haber escrito el fichero en disco antes de rechazarlo:
-                # lo borramos para que no quede como landmine.
                 print(f"  ❌ Error subiendo regla (código {resultado.get('error')}): {resultado}")
-                print(f"  🔙 Limpiando fichero del manager por si quedó en disco...")
+                print("  🔙 Limpiando fichero del manager por si quedó en disco...")
                 _borrar_regla_manager(token, ctx, nombre_xml)
 
-                # FIX #59 — el error 1113 "XML syntax error" del endpoint PUT
-                # /rules/files ha resultado ser, repetidamente en este mismo
-                # entorno, un FALSO POSITIVO de la propia API/dashboard de
-                # Wazuh (no de nuestro XML): el mismo fichero, probado
-                # directamente con `wazuh-analysisd -t` en el manager, valida
-                # limpio. Coincide con issues conocidos del proyecto Wazuh
-                # (wazuh/wazuh#28781, wazuh-dashboard#632/#29274) donde el
-                # endpoint rechaza ficheros que el motor real acepta sin
-                # problema. Como nuestro fichero ya pasó validar_xml_localmente()
-                # antes de guardarse, avisamos de esto explícitamente en vez de
-                # dejar que parezca un fallo de la regla generada.
-                #
-                # FIX #68 — esta atribución a "ruido de la API" es correcta
-                # SOLO cuando no había ya un motivo real conocido para el
-                # rechazo. Si el linter había avisado de fallos críticos para
-                # esta tanda (ver avisos_criticos_previos), el 1113 casi
-                # seguro es consecuencia de ESE fallo, no de un capricho de la
-                # API — decirle al analista "es un falso positivo" en ese caso
-                # es engañoso y le anima a ignorar un problema real y ya
-                # diagnosticado. Se comprueba primero.
+                # FIX #59 / #68
                 cuerpo_error = json.dumps(resultado).lower()
                 es_1113 = "1113" in str(resultado.get("error", "")) or "xml syntax error" in cuerpo_error
                 if es_1113 and avisos_criticos_previos:
                     print(f"  ⚠️  Este error 1113 muy probablemente NO es ruido de la API: "
                           f"el linter ya había avisado de {len(avisos_criticos_previos)} "
-                          f"fallo(s) crítico(s) en esta tanda antes de aprobarla:")
+                          "fallo(s) crítico(s) en esta tanda antes de aprobarla:")
                     for a in avisos_criticos_previos:
                         print(f"       • {a[:110]}")
-                    print(f"       Corrige esos avisos y vuelve a generar antes de reintentar "
-                          f"la subida — no lo trates como un falso positivo de la API.")
+                    print("       Corrige esos avisos y vuelve a generar antes de reintentar "
+                          "la subida — no lo trates como un falso positivo de la API.")
                 elif es_1113:
-                    print(f"  ℹ️  Este error (1113 'XML syntax error') ha resultado ser, en este "
-                          f"entorno, un falso positivo de la API/dashboard de Wazuh — el fichero "
-                          f"ya pasó nuestra validación local (ET.fromstring) antes de guardarse "
-                          f"y el linter no encontró avisos críticos para esta tanda.")
-                    print(f"       Verifícalo directamente en el manager (no reinicia nada):")
+                    print("  ℹ️  Este error (1113 'XML syntax error') ha resultado ser, en este "
+                          "entorno, un falso positivo de la API/dashboard de Wazuh — el fichero "
+                          "ya pasó nuestra validación local antes de guardarse "
+                          "y el linter no encontró avisos críticos para esta tanda.")
+                    print("       Verifícalo directamente en el manager (no reinicia nada):")
                     print(f"         scp {xml_path} {WAZUH_SSH_USER}@{WAZUH_SSH_HOST}:~/")
                     print(f"         ssh {WAZUH_SSH_USER}@{WAZUH_SSH_HOST} 'sudo cp ~/{nombre_xml} /var/ossec/etc/rules/ && sudo /var/ossec/bin/wazuh-analysisd -t'")
-                    print(f"       Si NO imprime ningún ERROR/CRITICAL, es seguro aplicarlo con:")
+                    print("       Si NO imprime ningún ERROR/CRITICAL, es seguro aplicarlo con:")
                     print(f"         ssh {WAZUH_SSH_USER}@{WAZUH_SSH_HOST} 'sudo systemctl restart wazuh-manager'")
                 return False
             subida_ok = True
             print(f"  ✅ Regla subida: /var/ossec/etc/rules/{nombre_xml}")
     except urllib.error.HTTPError as e:
-        cuerpo = e.read().decode()
+        cuerpo = e.read().decode(errors="replace")
         print(f"  ❌ HTTP {e.code} al subir regla: {cuerpo}")
-        # FIX #43 — un HTTPError también puede dejar el fichero en disco parcialmente.
         if subida_ok is False:
-            print(f"  🔙 Limpiando fichero del manager por si quedó en disco...")
+            print("  🔙 Limpiando fichero del manager por si quedó en disco...")
             _borrar_regla_manager(token, ctx, nombre_xml)
         return False
-    except Exception as e:
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, json.JSONDecodeError) as e:
         print(f"  ❌ Error al subir regla: {e}")
         if subida_ok is False:
-            print(f"  🔙 Limpiando fichero del manager por si quedó en disco...")
+            print("  🔙 Limpiando fichero del manager por si quedó en disco...")
             _borrar_regla_manager(token, ctx, nombre_xml)
         return False
 
     # 2. FIX #28 — validar configuración ANTES de reiniciar.
-    # Esta validación semántica de Wazuh es más estricta que ET.fromstring:
-    # puede rechazar ficheros que pasaron la validación local de Python.
-    print(f"  🔍 Validando configuración del manager antes de reiniciar...")
+    print("  🔍 Validando configuración del manager antes de reiniciar...")
     if not _validar_config_manager(token, ctx):
-        print(f"  ❌ La regla no valida — NO se reinicia el manager (se evita dejarlo caído).")
+        print("  ❌ La regla no valida — NO se reinicia el manager (se evita dejarlo caído).")
         _borrar_regla_manager(token, ctx, nombre_xml)
         return False
-    print(f"  ✅ Configuración válida.")
+    print("  ✅ Configuración válida.")
 
-    # 3. Reiniciar el manager
+    # 3. Reiniciar el manager (con rollback si el reinicio falla)
     try:
         req = urllib.request.Request(
-            f"{WAZUH_API_URL}/manager/restart",
+            f"{base_url}/manager/restart",
             data=b"{}",
             method="PUT",
             headers={
@@ -1924,28 +2062,34 @@ def subir_regla_wazuh_api(xml_path: str, nombre_xml: str, rule_id: int,
         with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
             resultado = json.loads(resp.read().decode())
             if resultado.get("error", 1) != 0:
-                print(f"  ⚠️  Regla subida pero error al reiniciar: {resultado}")
+                print(f"  ⚠️  Error al reiniciar el manager: {resultado}. Ejecutando rollback...")
+                _borrar_regla_manager(token, ctx, nombre_xml)
                 return False
-            print(f"  🔄 Manager reiniciando...")
-    except Exception as e:
-        print(f"  ⚠️  Regla subida pero no se pudo reiniciar: {e}")
-        print(f"       Reinicia manualmente: sudo systemctl restart wazuh-manager")
+            print("  🔄 Manager reiniciando...")
+    except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, json.JSONDecodeError) as e:
+        print(f"  ⚠️  No se pudo reiniciar el manager: {e}. Ejecutando rollback...")
+        _borrar_regla_manager(token, ctx, nombre_xml)
         return False
 
-    # 4. FIX #29 — confirmar que la regla está activa
+    # 4. FIX #29 — confirmar que la(s) regla(s) están activas
+    ids_label = (
+        str(rule_id)
+        if isinstance(rule_id, int)
+        else ",".join(str(r) for r in rule_id)
+    )
     if verificar_regla_activa(token, ctx, rule_id):
-        print(f"  ✅ Regla {rule_id} CONFIRMADA activa en el manager.")
+        print(f"  ✅ Regla(s) {ids_label} CONFIRMADA(s) activa(s) en el manager.")
         return True
-    print(f"  ⚠️  No se pudo confirmar la regla {rule_id} en 90s.")
-    print(f"       Comprueba manualmente en el dashboard: rule.id:{rule_id}")
+    print(f"  ⚠️  No se pudo confirmar la(s) regla(s) {ids_label} en 90s.")
+    print(f"       Comprueba manualmente en el dashboard: rule.id:{ids_label}")
     return False
 
 
 # ==========================================
 # AGENTE PRINCIPAL
 # ==========================================
-def ejecutar_agente(client):
-
+def ejecutar_agente(client: Any) -> None:
+    """Flujo interactivo completo: selección, análisis, validación, aprobación y despliegue."""
     repo = cargar_repo()
 
     try:
@@ -1970,12 +2114,8 @@ def ejecutar_agente(client):
     print(f"\n--- 🧠 Analizando: {nombre_archivo} ---")
 
     try:
-        # FIX #52 — todo el ciclo reservar-ID → analizar → confirmar/subir se
-        # hace bajo lock para que dos ejecuciones concurrentes del agente no
-        # puedan reservar el mismo ID de Wazuh (ver _bloqueo_repo()).
+        # FIX #52 — todo el ciclo bajo lock exclusivo
         with _bloqueo_repo():
-            # Se recarga el repo YA con el lock tomado: el que se leyó al principio pudo
-            # quedar desfasado si otra instancia reservó IDs mientras se elegía el archivo.
             repo = cargar_repo()
             contenido = extraer_texto(nombre_archivo)
             if not contenido:
@@ -1995,7 +2135,11 @@ def ejecutar_agente(client):
                 return
 
             xml_raw = resultado.get("wazuh_rule_xml", "")
-            xml_preview = limpiar_xml(xml_raw) if xml_raw else "N/A"
+            xml_preview = (
+                validar_y_corregir_ids(limpiar_xml(xml_raw), nuevo_id)
+                if xml_raw
+                else "N/A"
+            )
 
             print("\n" + "="*60)
             print(f"🖥️  OS DETECTADO: {resultado.get('os_detectado', 'N/A').upper()}")
@@ -2017,7 +2161,7 @@ def ejecutar_agente(client):
             num_reglas = contar_reglas_en_xml(xml_preview)
             print(f"\nℹ️  Reglas: {num_reglas}  |  IDs: {nuevo_id} – {nuevo_id + max(num_reglas-1, 0)}")
 
-            # FIX #37 — linter: avisos sobre reglas que no dispararían
+            # FIX #37 — linter: avisos sobre reglas que no dispararían o tampering
             avisos = lint_reglas(xml_preview) if xml_preview != "N/A" else []
             avisos_criticos = [a for a in avisos if es_aviso_critico(a)]  # FIX #68
             if avisos:
@@ -2044,21 +2188,26 @@ def ejecutar_agente(client):
                     # FIX #24 — subida automática via API REST
                     xml_path = os.path.join(PENDING_DIR, f'regla_{nuevo_id}_wazuh.xml')
                     nombre_xml = f'regla_{nuevo_id}_wazuh.xml'
+                    rule_ids_lote = list(range(nuevo_id, nuevo_id + num_guardadas))
                     if WAZUH_API_PASS:
-                        print(f"\n🚀 Subiendo regla al manager via API REST...")
-                        exito = subir_regla_wazuh_api(xml_path, nombre_xml, nuevo_id,
-                                                       avisos_criticos_previos=avisos_criticos)  # FIX #29, #68
+                        print("\n🚀 Subiendo regla al manager via API REST...")
+                        exito = subir_regla_wazuh_api(
+                            xml_path,
+                            nombre_xml,
+                            rule_ids_lote,
+                            avisos_criticos_previos=avisos_criticos,
+                        )
                         # FIX #48 — reflejar en el repo el resultado real de la subida
                         actualizar_estado_regla(repo, nuevo_id, "activa" if exito else "fallida_subida")
                         if exito:
                             print(f"🎯 Ciclo completo: regla generada, validada y ACTIVA. Dashboard: rule.id:{nuevo_id}")
                         else:
-                            print(f"⚠️  Subida automática fallida. Sube manualmente:")
+                            print("⚠️  Subida automática fallida. Sube manualmente:")
                             print(f"   scp {xml_path} {WAZUH_SSH_USER}@{WAZUH_SSH_HOST}:~/")
                             print(f"   ssh {WAZUH_SSH_USER}@{WAZUH_SSH_HOST} 'sudo mv ~/{nombre_xml} /var/ossec/etc/rules/ && sudo systemctl restart wazuh-manager'")
                     else:
                         actualizar_estado_regla(repo, nuevo_id, "pendiente_manual")  # FIX #48
-                        print(f"\nℹ️  WAZUH_API_PASS no configurada — sube manualmente:")
+                        print("\nℹ️  WAZUH_API_PASS no configurada — sube manualmente:")
                         print(f"   scp {xml_path} {WAZUH_SSH_USER}@{WAZUH_SSH_HOST}:~/")
                         print(f"   ssh {WAZUH_SSH_USER}@{WAZUH_SSH_HOST} 'sudo mv ~/{nombre_xml} /var/ossec/etc/rules/ && sudo systemctl restart wazuh-manager'")
                 else:
@@ -2069,28 +2218,20 @@ def ejecutar_agente(client):
     except Exception as e:
         # FIX #19 / FIX #33 — diferenciar error de cuota (SDK google-genai)
         if es_error_de_cuota(e):
-            print(f"\n❌ Cuota de Gemini agotada (tier gratuito: 20 llamadas/día).")
-            print(f"   Espera unos minutos o hasta mañana e inténtalo de nuevo.")
+            print("\n❌ Cuota de Gemini agotada (tier gratuito: 20 llamadas/día).")
+            print("   Espera unos minutos o hasta mañana e inténtalo de nuevo.")
             return
         print(f"\n❌ Error inesperado: {e}")
-        import traceback
         traceback.print_exc()
+
 
 # ==========================================
 # FIX #51 — MODO NO INTERACTIVO (BATCH / CRON)
 # ==========================================
-def ejecutar_agente_auto(client):
+def ejecutar_agente_auto(client: Any) -> None:
     """
-    Procesa TODOS los archivos nuevos de INPUTS_DIR sin pedir confirmación
-    por teclado (ningún input()), para poder integrarlo en un cron/tarea
-    programada. Antes el agente solo funcionaba de forma 100% interactiva.
-
-    Criterio de auto-aprobación, deliberadamente conservador: una regla solo
-    se sube automáticamente al manager si el XML se guarda correctamente Y
-    el linter NO reporta avisos críticos (AVISOS_CRITICOS: sintaxis que
-    rompe el manager, o reglas que nunca dispararían/dispararían con todo).
-    Si hay avisos críticos, la regla se guarda igualmente en PENDING_DIR
-    para que un humano la revise, pero NUNCA se sube sola al manager.
+    Procesa todos los archivos nuevos de INPUTS_DIR sin interacción humana.
+    Solo despliega automáticamente si no existen avisos críticos del linter.
     """
     repo = cargar_repo()
     os.makedirs(INPUTS_DIR, exist_ok=True)
@@ -2113,7 +2254,7 @@ def ejecutar_agente_auto(client):
         print(f"\n--- 🧠 [auto] Analizando: {nombre_archivo} ---")
         try:
             with _bloqueo_repo():  # FIX #52
-                repo = cargar_repo()  # recarga con el lock tomado (ver ejecutar_agente)
+                repo = cargar_repo()
                 contenido = extraer_texto(nombre_archivo)
                 if not contenido:
                     print("❌ No se pudo extraer texto del archivo. Se omite.")
@@ -2128,7 +2269,11 @@ def ejecutar_agente_auto(client):
                     continue
 
                 xml_raw = resultado.get("wazuh_rule_xml", "")
-                xml_preview = limpiar_xml(xml_raw) if xml_raw else "N/A"
+                xml_preview = (
+                    validar_y_corregir_ids(limpiar_xml(xml_raw), nuevo_id)
+                    if xml_raw
+                    else "N/A"
+                )
                 avisos = lint_reglas(xml_preview) if xml_preview != "N/A" else []
                 avisos_criticos = [a for a in avisos if es_aviso_critico(a)]
 
@@ -2146,7 +2291,7 @@ def ejecutar_agente_auto(client):
 
                 if avisos_criticos:
                     print(f"⚠️  {len(avisos_criticos)} aviso(s) crítico(s) del linter — "
-                          f"NO se sube automáticamente, requiere revisión manual:")
+                          "NO se sube automáticamente, requiere revisión manual:")
                     for a in avisos_criticos:
                         print(f"   • {a}")
                     actualizar_estado_regla(repo, nuevo_id, "revision_manual")
@@ -2159,25 +2304,88 @@ def ejecutar_agente_auto(client):
 
                 xml_path = os.path.join(PENDING_DIR, f'regla_{nuevo_id}_wazuh.xml')
                 nombre_xml = f'regla_{nuevo_id}_wazuh.xml'
+                rule_ids_lote = list(range(nuevo_id, nuevo_id + num_guardadas))
                 print("🚀 Subiendo regla al manager via API REST (auto)...")
-                exito = subir_regla_wazuh_api(xml_path, nombre_xml, nuevo_id,
-                                               avisos_criticos_previos=avisos_criticos)  # FIX #68
+                exito = subir_regla_wazuh_api(
+                    xml_path,
+                    nombre_xml,
+                    rule_ids_lote,
+                    avisos_criticos_previos=avisos_criticos,
+                )
                 actualizar_estado_regla(repo, nuevo_id, "activa" if exito else "fallida_subida")
                 if exito:
                     print(f"🎯 Regla {nuevo_id} activa en el manager.")
                 else:
-                    print(f"⚠️  Subida automática fallida. Revisar manualmente.")
+                    print("⚠️  Subida automática fallida. Revisar manualmente.")
 
         except Exception as e:
             if es_error_de_cuota(e):
                 print("❌ Cuota de Gemini agotada. Deteniendo el modo --auto.")
                 return
             print(f"❌ Error inesperado procesando '{nombre_archivo}': {e}")
-            import traceback
             traceback.print_exc()
             continue
 
     print("\n✅ Modo --auto: procesamiento de archivos nuevos finalizado.")
+
+
+# ==========================================
+# UTILIDADES CLI OFFLINE (SIN API KEYS)
+# ==========================================
+def ejecutar_lint_only(xml_path: str) -> int:
+    """Valida localmente un fichero de reglas Wazuh XML (sin llamadas a Gemini ni Wazuh)."""
+    if not os.path.isfile(xml_path):
+        print(f"❌ Archivo XML no encontrado: {xml_path}")
+        return 1
+    with open(xml_path, 'r', encoding='utf-8') as f:
+        raw_xml = f.read()
+
+    xml_limpio = limpiar_xml(raw_xml)
+    num_reglas = contar_reglas_en_xml(xml_limpio)
+    if num_reglas == 0:
+        print(f"❌ No se encontraron bloques <rule> en {xml_path}")
+        return 1
+    if not validar_xml_localmente(xml_limpio):
+        return 1
+
+    avisos = lint_reglas(xml_limpio)
+    criticos = [a for a in avisos if es_aviso_critico(a)]
+    informativos = [a for a in avisos if not es_aviso_critico(a)]
+
+    print(f"🔎 Lint de '{xml_path}': {num_reglas} regla(s) | {len(criticos)} crítico(s) | {len(informativos)} aviso(s)")
+    for a in criticos:
+        print(f"  ❌ [CRÍTICO] {a}")
+    for a in informativos:
+        print(f"  ⚠️  [AVISO]   {a}")
+
+    if criticos:
+        return 1
+    print("✅ XML válido y libre de fallos críticos.")
+    return 0
+
+
+def ejecutar_validate_sigma(sigma_path: str) -> int:
+    """Valida localmente una regla Sigma YAML (sin llamadas a Gemini)."""
+    if not os.path.isfile(sigma_path):
+        print(f"❌ Archivo Sigma no encontrado: {sigma_path}")
+        return 1
+    if not _YAML_DISPONIBLE:
+        print("❌ PyYAML no está instalado. Instálalo con: pip install PyYAML")
+        return 1
+    with open(sigma_path, 'r', encoding='utf-8') as f:
+        raw_sigma = f.read().strip()
+
+    if not raw_sigma:
+        print(f"❌ El archivo Sigma está vacío: {sigma_path}")
+        return 1
+
+    error = validar_sigma_localmente(raw_sigma)
+    if error:
+        print(f"❌ Regla Sigma inválida ({sigma_path}): {error}")
+        return 1
+    print(f"✅ Regla Sigma válida: {sigma_path}")
+    return 0
+
 
 # ==========================================
 # INICIO
@@ -2191,7 +2399,20 @@ if __name__ == "__main__":
              "automáticamente las reglas sin avisos críticos del linter; "
              "el resto queda guardado para revisión manual."
     )
+    parser.add_argument(
+        "--lint-only", metavar="XML_PATH",
+        help="Ejecuta el sanitizador y linter local sobre un XML de Wazuh sin usar API keys."
+    )
+    parser.add_argument(
+        "--validate-sigma", metavar="YAML_PATH",
+        help="Valida localmente una regla Sigma YAML sin usar API keys."
+    )
     args = parser.parse_args()
+
+    if args.lint_only:
+        raise SystemExit(ejecutar_lint_only(args.lint_only))
+    if args.validate_sigma:
+        raise SystemExit(ejecutar_validate_sigma(args.validate_sigma))
 
     client = setup_gemini()
     print("--- 🛡️ WAZUH AI RULE AGENT 🛡️ ---")
@@ -2199,3 +2420,4 @@ if __name__ == "__main__":
         ejecutar_agente_auto(client)
     else:
         ejecutar_agente(client)
+

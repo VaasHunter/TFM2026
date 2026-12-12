@@ -1,0 +1,31 @@
+<group name="local,sshd,">
+  <rule id="100201" level="5">
+    <if_group>sshd</if_group>
+    <regex>Failed password for </regex>
+    <description>SSH failed password authentication attempt (correlation candidate)</description>
+    <mitre>
+      <id>T1110.001</id>
+    </mitre>
+    <group>linux,sshd,ssh_auth_failure_candidate,</group>
+  </rule>
+
+  <rule id="100202" level="10" frequency="8" timeframe="120">
+    <if_matched_sid>100201</if_matched_sid>
+    <same_source_ip />
+    <description>Multiple SSH failed password attempts from the same source IP — SSH brute-force detected</description>
+    <mitre>
+      <id>T1110.001</id>
+    </mitre>
+    <group>linux,sshd,authentication_failures,</group>
+  </rule>
+
+  <rule id="100203" level="9">
+    <if_group>syscheck</if_group>
+    <regex>\.ssh/authorized_keys</regex>
+    <description>Modification to SSH authorized_keys file — potential post-compromise persistence</description>
+    <mitre>
+      <id>T1098.004</id>
+    </mitre>
+    <group>linux,persistence,syscheck,</group>
+  </rule>
+</group>
