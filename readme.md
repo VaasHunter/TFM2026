@@ -1,276 +1,142 @@
-# Infraestructura CTI: MISP, Wazuh y Telegram  - AGENTE IA
+# TFM2026: Automated CTI Platform & AI Detection Engineering Agent
 
-El siguiente documento recoge el desarrollo y código utilizado de las siguientes herramientas:
-
-* Una infraestructura orquestada y automatizada de recolección, filtrado, generación de inteligencia y alertado basada las plataformas MISP, Wazuh y Telegram
-* Un agente desarrollado en Python que automatiza la traducción de informes de inteligencia de amenazas (CTI) en reglas de detección nativas para la plataforma Wazuh, extrayendo indicadores de compromiso (IoCs) y patrones desde documentos de texto o PDF, generando el código XML.
-
----
-
-# Despliegue de Infraestructura CTI: MISP, Wazuh y Telegram
-
-En este repositorio se encuentran los ficheros y scripts necesarios para desplegar una infraestructura de Inteligencia de Amenazas (CTI) basada en las siguientes plataformas:
-
-* **MISP**: Plataforma open source de Inteligencia de Amenazas diseñada para la recolección, correlación y distribución estandarizada de eventos basados en Indicadores de Compromiso (IoCs).
-* **WAZUH**: Plataforma unificada de seguridad *open-source* que combina capacidades de SIEM (Gestión de Eventos e Información de Seguridad) y XDR (Detección y Respuesta Extendidas).
-* **Telegram**: Servicio de mensajería instantánea basado en la nube que opera sobre el protocolo criptográfico propietario cliente-servidor MTProto (con cifrado extremo a extremo en chats secretos).
+> **Project Scope & Ownership**
+> This repository contains a collaborative Master's Thesis (`TFM2026`) cybersecurity platform focused on threat intelligence and automated detection for the Spanish logistics sector:
+> - **My Core Contribution — AI Detection Engineering Agent ([`wazuh/AGENTE IA/`](./wazuh/AGENTE%20IA/)):** Designed and implemented the Python + Google Gemini agent (`agente.py`), deterministic rule sanitizer and 25-check custom linter, Sigma/XML validators, Human-in-the-Loop approval gate, Wazuh REST API deployment pipeline with automatic rollback, automated `pytest` suite, and offline CLI tooling.
+> - **Broader Team Platform — MISP, Wazuh & Telegram CTI Infrastructure ([`misp/`](./misp/) & [`wazuh/plataformaCTI/`](./wazuh/plataformaCTI/)):** Built and maintained by the broader thesis team to collect OSINT/dark-web/EASM intelligence into MISP, deduplicate IoCs, and dispatch proactive Telegram alerts via Wazuh; documented below to show how the AI Detection Agent integrates into the shared Wazuh SIEM Manager.
 
 ---
 
-## Flujo de Trabajo
+## Unified Architecture & Integration
 
-El proceso, desde la recolección del dato en bruto hasta la alerta enviada a Telegram, es el siguiente:
+Both components operate complementarily around a shared **Wazuh SIEM Manager**:
+- The **Team CTI Platform** ingests IoCs and event metadata from 9 collectors into MISP, pulls tagged events into `/var/ossec/logs/misp_alerts.json` via `misp_ingestor.sh`, matches rule `200505` in `local_rules.xml`, and dispatches formatted alerts to Telegram.
+- The **AI Detection Engineering Agent** translates unstructured CTI advisories (PDF/TXT) into behavioral **Sigma** and **Wazuh 4.x XML** detection rules (`regla_<ID>_wazuh.xml` in `/var/ossec/etc/rules/`), validating every rule locally and via the Wazuh REST API with automatic rollback before activating detections on the manager.
 
-1. **Recolección y Análisis**: Los diferentes scripts (*scrapers*) analizan, mediante el uso de patrones REGEX, diferentes fuentes de inteligencia en busca de cadenas contenidas en ficheros de texto (relacionadas con empresas, entidades público-privadas y terminología del sector logístico español). Estos scripts se ejecutan de forma periódica y automatizada usando *cronjobs*.
-2. **Ingesta en MISP**: Si hay coincidencias, el *scraper* formatea el dato recogido para su correcta lectura por parte de MISP, lo etiqueta y lo ingesta en la plataforma.
-3. **Procesamiento hacia WAZUH**: Mediante un *cronjob* en el servidor SIEM, se ejecuta un *script* en bash (`misp_ingestor.sh`) que consulta los nuevos eventos etiquetados en MISP, previene la duplicidad mediante una caché local y escribe el evento en un archivo de log local (`misp_alerts.json`).
-4. **Inyección y Alerta**: WAZUH monitoriza este archivo JSON en tiempo real. Al detectar una nueva entrada, se evalúa el fichero de reglas (`local_rules.xml`) y dispara una regla personalizada de nivel crítico que invoca el módulo de integración, enviando la alerta formateada a Telegram.
+```mermaid
+flowchart LR
+    subgraph TEAM["Team CTI Platform (MISP + Wazuh + Telegram)"]
+        direction TB
+        T1["9 OSINT / Dark Web / EASM Collectors (misp/opt/ingestor_*.py)"] --> T2["MISP Platform (Tagged Events)"]
+        T2 --> T3["Middleware (misp_ingestor.sh + .misp_cache.txt)"]
+        T3 --> T4["misp_alerts.json -> local_rules.xml (Rule 200505)"]
+        T4 --> T5["Telegram Alert Bot (custom-telegram)"]
+    end
 
----
+    subgraph AGENT["My Core Contribution: AI Detection Engineering Agent (wazuh/AGENTE IA/)"]
+        direction TB
+        A1["CTI Report (PDF / TXT)"] --> A2["SHA-256 Dedup & Injection Sanitization"]
+        A2 --> A3["Gemini Call 1: Structured Analysis (ANALYSIS_SCHEMA)"]
+        A3 --> A4["MITRE ATT&CK + OS/Web Profile + Sigma YAML"]
+        A4 --> A5["Gemini Call 2: Wazuh 4.x XML Rules"]
+        A5 --> A6["Deterministic Sanitizer & 25-Check Linter (0 LLM Calls)"]
+        A6 --> A7["Approval Gate (HITL Interactive / Conservative --auto)"]
+        A7 --> A8["Wazuh REST API: PUT -> Pre-Restart Validation -> Restart -> Active Verification"]
+        A8 -. "On PUT 1113 / Validation / Restart Failure" .-> A9["Automatic DELETE Rollback"]
+    end
 
-## Tipos de Scrapers
-
-Los *scrapers* se dividen en dos grupos principales alojados en la ruta `/opt/` de la plataforma MISP:
-
-### 1. Scrapers Operativos
-Su objetivo es encontrar inteligencia accionable basada en IoCs.
-
-* **`ingestor_cert.py`** (Monitorización de subdominios con crt.sh): Monitoriza la emisión de certificados SSL/TLS en subdominios (*wildcards*) que contienen nombres comerciales del sector logístico. Permite detectar de forma temprana posibles infraestructuras de *phishing* o servidores C&C. El primer subdominio de cada empresa se contrasta contra VirusTotal (por restricciones de la API gratuita); si tiene históricos positivos en dos o más motores, se categoriza como malicioso.
-* **`ingestor_shodan.py`** (Surface y Fugas mediante API de Shodan): Monitoriza la superficie de ataque externa (EASM). Detecta puertos críticos expuestos y alerta exclusivamente sobre vulnerabilidades confirmadas (CVEs), usando una función para evitar duplicidades.
-* **`ingestor_paste.py`** (Sitios Paste): Utiliza técnicas de búsqueda avanzada (*Dorks*) para monitorizar repositorios de texto plano (Pastebin, ControlC y Rentry). Localiza fugas de información y credenciales analizando el HTML y las marcas de tiempo para descartar publicaciones obsoletas.
-* **`ingestor_onion.py`** (Dark Web Tor/Onion): Rastrea foros clandestinos en la red Tor identificando posibles filtraciones de datos atribuidas a determinados actores ransomware.
-* **`ingestor_otx.py`** (AlienVault OTX): Extrae informes de inteligencia (*pulses*) relativos a campañas de Ransomware, DDoS y Leaks, obteniendo IoCs de *networking* (IPs y dominios).
-* **`ingestor_ransomware.py`** (Ransomware.live): Interactúa con APIs de seguimiento de grupos de Ransomware y genera alertas si una entidad logística española es publicada en esta plataforma.
-
-### 2. Scrapers Tácticos y Estratégicos
-Focalizados en tendencias, técnicas y análisis proactivo.
-
-* **`ingestor_osint.py`**: Monitoriza canales RSS y *feeds* de diferentes fuentes, entidades y grupos de colaboración relacionados con ciberseguridad.
-* **`ingestor_incidentbuddy.py`** (Inteligencia Estratégica y TTPs): Consolida las Tácticas, Técnicas y Procedimientos (TTPs) de los grupos y actores de amenazas, mapeándolos bajo el marco MITRE ATT&CK.
-* **`ingestor_eurepoc.py`** (Consorcio EuRepoC): A partir de una base de datos local en `.xlsx` , previamente descargada de la plataforma Eurepoc aplicando los filtros correspondientes, extrae ,mediante patrones RegEx, diferentes campos como actores de amenazas (APTs), países de origen, tipología e IoCs. El uso de un archivo local en lugar de API responde a la negativa del consorcio Eurepoc a la petición de facilitar su API alegando que no facilitan dicha API a particulares o estudiantes.
-
----
-
-## Listados Dinámicos
-
-Para mejorar la eficiencia, optimizar recursos y facilitar el mantenimiento, los *scrapers* no utilizan *hardcoding* (términos embebidos en el código). En su lugar, leen la información desde los siguientes ficheros de texto plano:
-
-* **`Empresas.txt`**: Listado  de las principales empresas privadas y entes públicos pertenecientes al sector logístico tanto con sede en España como empresas extranjeras con fuerte presencia en territorio español.
-* **`Terminos.txt`**: Vocabulario específico del sector (español e inglés) en sus verticales terrestre, aérea y marítima.
-* **`Actores.txt`**: Directorio de grupos APT y cibercriminales relacionados con el sector logístico.
-* **`Amenazas.txt`**: Tipología de los vectores de ataque.
-* **`Fuentes.txt`**: Repositorio de URLs de tipo OSINT.
+    A8 --> WAZUH["Shared Wazuh 4.x SIEM Manager (/var/ossec/etc/rules/)"]
+    T4 --> WAZUH
+```
 
 ---
 
-## Integración, Orquestación y Respuesta
+## AI Detection Engineering Agent (`wazuh/AGENTE IA/`)
 
-Esta infraestructura requiere un *Middleware* y configuraciones estandarizadas en WAZUH:
+Full documentation is available in [`wazuh/AGENTE IA/README.md`](./wazuh/AGENTE%20IA/README.md). Key engineering highlights:
 
-* **Conector y Gestor de Estado** (`/opt/misp_ingestor.sh`): Actúa como puente consultando la API de MISP para eventos recientes. Aplica doble validación (memoria caché y etiquetado API) para prevenir duplicados.
-* **Script de Integración** (`/var/ossec/integrations/custom-telegram`): Invocado por `wazuh-integrator`. Normaliza y formatea los datos de la alerta para una visualización legible y accionable en Telegram.
-* **Regla de Activación y Lectura de Logs**: En `/var/ossec/etc/ossec.conf` se habilita la monitorización continua (mediante la directiva  `<localfile>`) del archivo JSON generado por el middleware. Paralelamente, en `/var/ossec/etc/rules/local_rules.xml` se ha configurado una regla personalizada de criticidad máxima (Nivel 14) que reacciona ante cualquier nueva entrada en dicho log y dispara automáticamente el módulo de integración para el alertado.
+### AI Safety, LLM Hardening & Guardrails
 
----
+- **Indirect Prompt Injection & Input Bounds:** Enforces `MAX_INPUT_BYTES` (20 MB), `MAX_CHARS` (30,000), and `_sanitizar_informe()` (strips literal `<INFORME>` / `</INFORME>` delimiter breakouts), while `ANALYSIS_SCHEMA` pins Call 1 outputs via Gemini `response_schema` JSON decoding at `temperature=0.1` with explicit HTTP timeouts (`GEMINI_TIMEOUT_SECONDS`).
+- **Deterministic Sanitization & Schema Validation:** Parses XML via `defusedxml` (and explicitly blocks `<!DOCTYPE>` / `<!ENTITY>` declarations), repairs broken leaf-tag entities (`<!ENTITY`, `<script>`, `&`), applies context-aware IOC refanging (`hxxp`, `[.]`), validates Sigma YAML structure (`title`, `logsource`, `detection.condition`, banning `pass` values), and normalizes `rule id` attributes + `<if_matched_sid>` links regardless of attribute order.
+- **25-Check Custom Linter (`0` LLM tokens):** Flags syntax/semantic issues across 19 rule groups before approval or auto-deployment (e.g., `PCRE` in `OS_Regex`, illegal `<field>`+`<regex>` combos, `frequency` without `if_matched_*` or `<same_source_ip />`, Sysmon 10–26 missing `_`, raw Sysmon fields, wrong MITRE techniques) and **security-blocks** `overwrite="yes"`, `level="0"`, and non-custom IDs `< 100000` to neutralize rule-suppression injection.
+- **Fail-Closed & Rollback-Safe Deployment:** Defaults to strict TLS verification (`WAZUH_VERIFY_SSL=true`) and PID-aware fail-closed repo locking; executes `PUT /rules/files/{file}` -> `GET /manager/configuration/validation` -> `PUT /manager/restart` -> `GET /rules?rule_ids=...`, issuing automatic `DELETE` rollback on any failure to prevent broken XML "landmines" from taking down `wazuh-manager`.
 
-## Seguridad Operacional (OPSEC) y Políticas de Retención
+### End-to-End Validation Artifacts
 
-Adoptando los principios de *Security by Design* y *Least Privilege* (Mínimo Privilegio), se protege la información sensible de la infraestructura:
+Sanitized reference CTI inputs, lint-clean Sigma/Wazuh rules, and expected Wazuh alert JSON schemas are archived in [`wazuh/AGENTE IA/examples/`](./wazuh/AGENTE%20IA/examples/) for offline verification:
 
-* **Gestión de Credenciales**: Las variables críticas (`MISP_URL`, `MISP_API_KEY`, `SHODAN_API`, `VT_API_KEY`, `TELEGRAM_TOKEN`, etc.) se alojan en archivos de entorno ocultos (`.env`).
-* **Permisos Estrictos**: Estos ficheros poseen permisos `chmod 600` y `chown root:root`, garantizando que únicamente el sistema operativo tenga capacidad de lectura.
-* **Plantillas en el repositorio**: los ficheros reales (`/opt/.secrets.env`) no se suben (`.gitignore`). Se incluye `.secrets.env.example` en `misp/opt/` y en `wazuh/plataformaCTI/opt/`; hay que copiarlo a `/opt/.secrets.env` en cada servidor y rellenarlo.
-* **Dependencias**: los *scrapers* de MISP necesitan las librerías de `misp/opt/requirements.txt` (`pip install -r requirements.txt`).
+| Threat Scenario | CTI Input & MITRE ATT&CK | Generated Rules | Expected Alert Schema |
+| :--- | :--- | :--- | :--- |
+| **OtterCookie Infostealer** (Windows / Sysmon) | [`cti_report.txt`](./wazuh/AGENTE%20IA/examples/ottercookie/cti_report.txt) (`T1059.007`, `T1059.001`, `T1555.003`, `T1547.001`) | [Sigma YAML](./wazuh/AGENTE%20IA/examples/ottercookie/sigma_rule.yml) · [Wazuh XML (`100101`–`100103`)](./wazuh/AGENTE%20IA/examples/ottercookie/wazuh_rules.xml) | [`expected_alert_schema.json`](./wazuh/AGENTE%20IA/examples/ottercookie/expected_alert_schema.json) (`rule.id: 100101`) |
+| **SSH Brute-Force & Persistence** (Linux) | [`cti_report.txt`](./wazuh/AGENTE%20IA/examples/ssh_bruteforce/cti_report.txt) (`T1110.001`, `T1098.004`) | [Sigma YAML](./wazuh/AGENTE%20IA/examples/ssh_bruteforce/sigma_rule.yml) · [Wazuh XML (`100201`–`100203`)](./wazuh/AGENTE%20IA/examples/ssh_bruteforce/wazuh_rules.xml) | [`expected_alert_schema.json`](./wazuh/AGENTE%20IA/examples/ssh_bruteforce/expected_alert_schema.json) (`rule.id: 100202`) |
 
-Para sanitizar los sistemas, optimizar el rendimiento y prevenir la degradación de las bases de datos, el sistema de *Cronjobs* ejecuta dos **políticas de retención de datos**:
-
-1. **Mantenimiento en Origen (MISP)**: Un script automatizado purga periódicamente los eventos históricos cuya vigencia supera los 30 días.
-2. **Mantenimiento Local (SIEM)**: Se emplea el demonio `logrotate` (nativo de Linux) sobre el archivo de alertas (misp_alerts.json). Esto permite rotar, comprimir y purgar el histórico de forma automatizada sin interrumpir la lectura sobre ese fichero en WAZUH, garantizando un flujo continuo.
-
-
-
----
----
----
-
-
-# Wazuh AI Rule Agent
-
-Agente en Python que convierte informes de **inteligencia de amenazas (CTI)** en
-**reglas de detección para Wazuh SIEM** de forma automática, usando el modelo
-**Google Gemini**. A partir de un informe (PDF o texto), el agente extrae los
-indicadores de compromiso (IOCs) y las técnicas (TTPs), genera las reglas en el
-formato XML nativo de Wazuh, las valida y — tras la aprobación de un analista —
-las despliega en el gestor a través de su API REST.
-
-Desarrollado como parte de un Trabajo de Fin de Máster sobre la protección del
-sector logístico frente a amenazas.
-
----
-
-## ¿Qué hace?
-
-El agente automatiza el proceso que tradicionalmente realiza un analista de forma
-manual: leer el informe, extraer los indicadores, escribir las reglas y desplegarlas
-en el SIEM. El flujo completo es:
-
-1. **Análisis del informe (1 llamada a Gemini).** Clasifica el sistema operativo
-   objetivo (Windows, Linux o genérico), genera una explicación técnica de la
-   amenaza, produce una regla en formato **Sigma** y extrae los IOCs. La salida se
-   garantiza mediante un esquema estructurado.
-2. **Generación de reglas (1 llamada a Gemini).** Produce entre 2 y 4 reglas de
-   detección en formato XML nativo de Wazuh, una por comportamiento o TTP.
-3. **Validación local.** Un *linter* interno revisa las reglas y advierte de
-   patrones que impedirían su activación (formatos de log inexistentes, indicadores
-   neutralizados, descripciones imprecisas, etc.) — sin consumir llamadas al modelo.
-4. **Aprobación humana.** El analista revisa las reglas y decide si las aprueba,
-   corrige o rechaza. La IA propone; el analista decide.
-5. **Despliegue seguro.** Sube la regla al gestor vía API REST, **valida la
-   configuración antes de reiniciar** (con *rollback* automático si falla) y, tras
-   el reinicio, **verifica que la regla ha quedado activa**.
-
-### Arquitectura de validación (tres capas)
-
-La fiabilidad se apoya en tres capas complementarias:
-
-- **Prevención en el prompt** — instrucciones calibradas con formatos reales de log
-  y ejemplos de patrones prohibidos.
-- **Detección local automatizada** — el *linter* que inspecciona las reglas antes de
-  la aprobación.
-- **Decisión humana** — el punto de control final del analista.
-
----
-
-## Requisitos
-
-- Python 3.9 o superior
-- Una clave de API de **Google Gemini** ([Google AI Studio](https://aistudio.google.com))
-- Un despliegue de **Wazuh 4.x** con la API REST habilitada (probado en 4.13.1)
-- Dependencias de Python (ver `requirements.txt`):
-  - `google-genai`
-  - `pypdf`
-  - `python-dotenv`
-
----
-
-## Instalación
+### Quickstart & Local Verification (Agent)
 
 ```bash
-# Clonar el repositorio
-git clone https://github.com/VaasHunter/TFM2026.git
-cd "TFM2026/wazuh/AGENTE IA"
-
-# (Recomendado) crear un entorno virtual
-python3 -m venv venv
-source venv/bin/activate
-
-# Instalar dependencias
+cd "wazuh/AGENTE IA"
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-```
+cp .env.example .env   # Populate GEMINI_API_KEY and Wazuh API settings
 
----
-
-## Configuración
-
-El agente lee sus credenciales de un fichero `.env` (que **no** se incluye en el
-repositorio por seguridad). Copia la plantilla y rellénala con tus valores:
-
-```bash
-cp .env.example .env
-```
-
-Edita `.env` con tus datos:
-
-```bash
-GEMINI_API_KEY=tu_clave_de_gemini
-GEMINI_MODEL=gemini-2.5-flash-lite
-WAZUH_API_URL=https://TU_MANAGER:55000
-WAZUH_API_USER=wazuh
-WAZUH_API_PASS=tu_contraseña_de_wazuh
-WAZUH_VERIFY_SSL=false
-WAZUH_SSH_USER=tu_usuario
-WAZUH_SSH_HOST=TU_MANAGER
-```
-
-| Variable | Descripción |
-|----------|-------------|
-| `GEMINI_API_KEY` | Clave de la API de Google Gemini (obligatoria). |
-| `GEMINI_MODEL` | Modelo a usar. Por defecto `gemini-2.5-flash-lite`. |
-| `WAZUH_API_URL` | URL de la API REST del gestor Wazuh (puerto 55000). |
-| `WAZUH_API_USER` / `WAZUH_API_PASS` | Credenciales de la API de Wazuh. Si se dejan vacías, el agente genera las reglas pero no las sube automáticamente (muestra los comandos manuales). |
-| `WAZUH_VERIFY_SSL` | Verificación del certificado TLS. `false` para entornos de laboratorio con certificados autofirmados. |
-| `WAZUH_SSH_USER` / `WAZUH_SSH_HOST` | Usuario y host para los comandos de despliegue manual de respaldo. |
-
-> **Nota de seguridad:** el fichero `.env` está excluido del repositorio mediante
-> `.gitignore`. No lo subas nunca a un repositorio público.
-
----
-
-## Uso
-
-```bash
+# Interactive HITL mode (place PDF/TXT advisories in inputs/)
 python3 agente.py
+
+# Non-interactive batch/cron mode (blocks auto-upload on any critical lint issue)
+python3 agente.py --auto
+
+# Offline verification without API keys (lints example Wazuh XML & Sigma YAML)
+python3 agente.py --lint-only examples/ottercookie/wazuh_rules.xml
+python3 agente.py --validate-sigma examples/ottercookie/sigma_rule.yml
+
+# Run automated unit tests & static linting
+pip install -e ".[dev]"
+ruff check .
+pytest -v
 ```
 
-1. Coloca los informes CTI (PDF o `.txt`) en la carpeta `inputs/`.
-2. Ejecuta el agente y selecciona el informe del menú.
-3. Revisa las reglas generadas y los avisos del *linter*.
-4. Aprueba (`s`) o rechaza (`n`). Si apruebas y las credenciales de la API de Wazuh
-   están configuradas, el agente desplegará la regla automáticamente.
+---
 
-### Estructura de carpetas
+## Team CTI Platform (`misp/` & `wazuh/plataformaCTI/`)
 
-El agente crea automáticamente las carpetas que necesita al ejecutarse:
+The broader team platform automates threat intelligence collection, correlation, and alerting for Spanish logistics entities:
 
-- **`inputs/`** — coloca aquí los informes CTI de entrada (PDF o texto). El agente
-  la crea si no existe.
-- **`pending_review/`** — el agente guarda aquí las reglas generadas: un fichero
-  `.xml` (para Wazuh) y un `.json` (con el análisis completo y la regla Sigma) por
-  cada tanda.
-- **`rules_repo.json`** — registro de las reglas generadas: identificadores, hash
-  SHA-256 del informe (para detectar duplicados) e IOCs. Se genera y actualiza
-  automáticamente.
+### 1. MISP Threat Intelligence Collectors (`misp/opt/`)
 
-Estas carpetas y ficheros de estado no se incluyen en el repositorio, ya que se
-generan durante la ejecución.
+Scheduled via [`misp/etc/cron.d/misp_tareas`](./misp/etc/cron.d/misp_tareas), the Python collectors read dynamic keyword lists (`empresas.txt`, `terminos.txt`, `actores.txt`, `amenazas.txt`, `fuentes.txt`, `sectores.txt`) rather than hardcoding targets:
+
+- **Operational IoC Collectors:**
+  - `ingestor_cert.py` — Certificate Transparency (`crt.sh`) subdomain monitoring with VirusTotal cross-checks.
+  - `ingestor_shodan.py` — External Attack Surface Management (EASM) for exposed services and confirmed CVEs.
+  - `ingestor_paste.py` — Dork-based monitoring of paste repositories for credential/data leaks.
+  - `ingestor_onion.py` — Tor/Onion dark-web leak portal monitoring via local SOCKS5 proxy (`127.0.0.1:9050`).
+  - `ingestor_otx.py` — AlienVault OTX pulses covering ransomware, DDoS, and leak campaigns.
+  - `ingestor_ransomware.py` — `ransomware.live` monitoring for victim disclosures matching target organizations.
+- **Tactical & Strategic Collectors:**
+  - `ingestor_osint.py` — RSS/OSINT advisory feed aggregation.
+  - `ingestor_incidentbuddy.py` — Threat actor TTP profiling mapped to MITRE ATT&CK.
+  - `ingestor_eurepoc.py` — Local EuRepoC dataset ingestion (`eurepoc.xlsx`) for geopolitical/APT attribution.
+
+### 2. Wazuh Integration, Alerting & OPSEC (`wazuh/plataformaCTI/`)
+
+- **Middleware (`opt/misp_ingestor.sh`):** Polls MISP via cron (`etc/cron.d/cron_tareas`), deduplicates events against `/opt/.misp_cache.txt`, writes normalized JSON events to `/var/ossec/logs/misp_alerts.json`, and tags exported events `Telegram-Enviado` in MISP.
+- **Wazuh Ingestion & Alerting:** `var/ossec/etc/ossec.conf` tails `misp_alerts.json`; `var/ossec/etc/rules/local_rules.xml` triggers critical rule `200505` (level 14) on `"integration": "proactive-misp"` and invokes `var/ossec/integrations/custom-telegram` (HTML-escaped Telegram Bot notifications).
+- **OPSEC & Retention:** Secrets are stored outside Git in `/opt/.secrets.env` (`chmod 600`, `chown root:root`) using `.secrets.env.example` templates; `etc/logrotate.d/rotacion_logs` enforces daily compression and 30-day retention on `misp_alerts.json`.
 
 ---
 
-## Ejemplo de flujo
+## Repository Structure
 
-Partiendo de un informe público de Microsoft sobre el malware **XorDDoS** (troyano
-DDoS para Linux), el agente genera, entre otras, una regla que detecta la
-modificación de `/etc/crontab` — una de las técnicas de persistencia descritas en el
-informe — mediante la monitorización de integridad de ficheros (FIM) de Wazuh. La
-regla puede probarse de forma segura, sin ejecutar malware real, reproduciendo el
-artefacto que crea el malware:
-
-```bash
-# En el endpoint monitorizado por Wazuh:
-echo "*/3 * * * * root /etc/cron.hourly/gcc.sh" | sudo tee -a /etc/crontab
+```text
+TFM2026/
+├── .github/workflows/ci.yml                # Automated ruff + pytest + example validation CI
+├── LICENSE                                 # MIT License
+├── readme.md                               # Root overview (ownership, architecture, integration)
+├── misp/                                   # [Team] MISP collectors, keyword lists & cron config
+└── wazuh/
+    ├── AGENTE IA/                          # [My Contribution] AI Detection Engineering Agent
+    │   ├── agente.py                       # Main agent, sanitizer, 25-check linter & Wazuh API deployer
+    │   ├── examples/                       # OtterCookie & SSH brute-force reference inputs/rules/schemas
+    │   ├── tests/                          # Pytest unit suite (linter, sanitizers, Sigma, rollback)
+    │   ├── pyproject.toml                  # Package metadata, pytest & ruff configuration
+    │   ├── requirements.txt                # Pinned Python dependencies
+    │   ├── .env.example                    # Environment variable template (fail-closed defaults)
+    │   └── README.md                       # Detailed agent documentation
+    └── plataformaCTI/                      # [Team] Wazuh MISP ingestor, Telegram integration & logrotate
 ```
 
-La alerta aparece en el panel de Wazuh filtrando por el identificador de la regla
-generada.
-
 ---
 
-## Notas
+## License
 
-- **Cuota de la API.** El nivel gratuito de Gemini está limitado en número de
-  llamadas diarias. El agente usa dos llamadas por informe y reintenta
-  automáticamente con espera exponencial ante indisponibilidad temporal del servicio
-  (errores 503/429).
-- **Dependencias del entorno de monitorización.** Las reglas solo se activan si el
-  agente Wazuh monitoriza la fuente correspondiente: las reglas de integridad de
-  ficheros (FIM) requieren que la ruta esté bajo `syscheck`, y las reglas de
-  auditoría requieren que el endpoint tenga cargadas las reglas de `auditd`
-  correspondientes.
-
----
-
-## Licencia
-
-Este proyecto se distribuye bajo la licencia MIT. Consulta el fichero `LICENSE`
-para más detalles.
-
+This project is licensed under the MIT License — see [`LICENSE`](./LICENSE).

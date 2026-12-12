@@ -1,0 +1,40 @@
+{
+  "_note": "Sanitized reference Wazuh alert payload illustrating the expected event schema for rule 100202 (offline review artifact).",
+  "timestamp": "2026-07-19T15:04:32.000+0000",
+  "rule": {
+    "level": 10,
+    "description": "Multiple SSH failed password attempts from the same source IP — SSH brute-force detected",
+    "id": "100202",
+    "frequency": 8,
+    "mitre": {
+      "id": [
+        "T1110.001"
+      ],
+      "tactic": [
+        "Credential Access"
+      ],
+      "technique": [
+        "Password Guessing"
+      ]
+    },
+    "groups": [
+      "local",
+      "sshd",
+      "linux",
+      "authentication_failures"
+    ]
+  },
+  "agent": {
+    "id": "002",
+    "name": "ubuntu-cti-sensor"
+  },
+  "decoder": {
+    "name": "sshd"
+  },
+  "data": {
+    "srcip": "198.51.100.10",
+    "srcport": "54321",
+    "dstuser": "admin"
+  },
+  "full_log": "Failed password for invalid user admin from 198.51.100.10 port 54321 ssh2"
+}

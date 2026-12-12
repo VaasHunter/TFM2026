@@ -1,0 +1,38 @@
+name: AI Detection Agent CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CI dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install PyYAML defusedxml pytest ruff
+
+      - name: Run ruff lint check
+        working-directory: wazuh/AGENTE IA
+        run: ruff check .
+
+      - name: Run deterministic unit tests
+        working-directory: wazuh/AGENTE IA
+        run: pytest -v
+
+      - name: Validate example detection rules (offline CLI smoke check)
+        working-directory: wazuh/AGENTE IA
+        run: |
+          python3 agente.py --lint-only examples/ottercookie/wazuh_rules.xml
+          python3 agente.py --lint-only examples/ssh_bruteforce/wazuh_rules.xml
+          python3 agente.py --validate-sigma examples/ottercookie/sigma_rule.yml
+          python3 agente.py --validate-sigma examples/ssh_bruteforce/sigma_rule.yml

@@ -1,0 +1,21 @@
+THREAT INTELLIGENCE SUMMARY: OTTERCOOKIE INFOSTEALER (SAMPLE INPUT)
+
+Family: OtterCookie (JavaScript / Node.js / Electron multi-stage infostealer)
+Associated Cluster: Contagious Interview / BeaverTail-adjacent developer targeting
+Primary Target Platforms: Windows, macOS, Linux (Windows Sysmon telemetry focus below)
+MITRE ATT&CK Techniques:
+- T1059.007: Command and Scripting Interpreter: JavaScript (Node.js payload execution)
+- T1059.001: Command and Scripting Interpreter: PowerShell (encoded staging command)
+- T1555.003: Credentials from Password Stores: Credentials from Web Browsers
+- T1547.001: Boot or Logon Autostart Execution: Registry Run Keys / Startup Folder
+
+Observed Behaviors:
+1. Initial execution drops and executes an obfuscated Node.js payload from user-writable paths
+   under %APPDATA%\Roaming\ (often via node.exe or an encoded PowerShell bootstrapper).
+2. The payload stages temporary collection files (e.g., wallet_dump.tmp or browser profile copies)
+   inside AppData\Roaming\ or AppData\Local\Temp\ to extract browser cookies, saved credentials,
+   and cryptocurrency wallet extensions.
+3. Persistence on Windows endpoints is established by writing autostart entries under
+   HKCU\Software\Microsoft\Windows\CurrentVersion\Run (e.g., NodeUpdater or BrowserHelper).
+4. C2 communication is conducted over HTTP/HTTPS to staging endpoints (example defanged IOC:
+   hxxps://cdn-update-helper[.]example[.]invalid/api/v2/collect).

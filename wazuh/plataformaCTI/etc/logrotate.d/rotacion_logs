@@ -40,4 +40,4 @@
 
 
 # Para buscar una cadena en concreto en un log comprimido, se puede realizar con el comando "zgrep". En el ejemplo siguiente, se busca una IP específica:
-# zgrep "2.134.147.5" /var/ossec/logs/misp_alerts.json.14.gz
+# zgrep "203.0.113.5" /var/ossec/logs/misp_alerts.json.14.gz

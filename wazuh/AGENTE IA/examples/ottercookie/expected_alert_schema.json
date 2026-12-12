@@ -1,0 +1,45 @@
+{
+  "_note": "Sanitized reference Wazuh alert payload illustrating the expected event schema for rule 100101 (offline review artifact).",
+  "timestamp": "2026-07-19T14:22:11.000+0000",
+  "rule": {
+    "level": 9,
+    "description": "OtterCookie Infostealer — Suspicious Node.js or encoded PowerShell execution from user AppData",
+    "id": "100101",
+    "mitre": {
+      "id": [
+        "T1059.007"
+      ],
+      "tactic": [
+        "Execution"
+      ],
+      "technique": [
+        "JavaScript"
+      ]
+    },
+    "groups": [
+      "local",
+      "ottercookie",
+      "windows",
+      "execution"
+    ]
+  },
+  "agent": {
+    "id": "001",
+    "name": "win11-lab-endpoint"
+  },
+  "decoder": {
+    "name": "windows_eventchannel"
+  },
+  "data": {
+    "win": {
+      "system": {
+        "eventID": "1",
+        "channel": "Microsoft-Windows-Sysmon/Operational"
+      },
+      "eventdata": {
+        "image": "C:\\Program Files\\nodejs\\node.exe",
+        "commandLine": "\"C:\\Program Files\\nodejs\\node.exe\" C:\\Users\\labuser\\AppData\\Roaming\\NodeUpdater\\payload.js"
+      }
+    }
+  }
+}

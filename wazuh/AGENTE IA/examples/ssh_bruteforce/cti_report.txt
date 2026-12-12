@@ -1,0 +1,16 @@
+THREAT INTELLIGENCE SUMMARY: AUTOMATED SSH BRUTE-FORCE & KEY PERSISTENCE (SAMPLE INPUT)
+
+Campaign Type: High-velocity SSH credential stuffing / dictionary brute-force against Linux edge hosts
+Target Platform: Linux (OpenSSH /var/log/auth.log + File Integrity Monitoring via Wazuh syscheck)
+MITRE ATT&CK Techniques:
+- T1110.001: Brute Force: Password Guessing
+- T1098.004: Account Manipulation: SSH Authorized Keys
+
+Observed Behaviors:
+1. Threat actors enumerate common administrative accounts (root, admin, deploy, ubuntu) via
+   automated SSH login attempts at rates exceeding 8 failed password authentications within
+   a 120-second window from a single source IP (example log: "Failed password for invalid user
+   admin from 198.51.100.10 port 54321 ssh2").
+2. Following successful authentication, operators immediately establish persistent backdoor
+   access by appending an attacker-controlled public key to ~/.ssh/authorized_keys or
+   /root/.ssh/authorized_keys.

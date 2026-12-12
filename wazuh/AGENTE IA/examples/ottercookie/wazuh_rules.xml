@@ -1,0 +1,31 @@
+<group name="local,ottercookie,">
+  <rule id="100101" level="9">
+    <if_group>sysmon_event1</if_group>
+    <field name="win.eventdata.commandLine">node\.exe.*AppData.Roaming|powershell\.exe.*-enc.*AppData</field>
+    <description>OtterCookie Infostealer — Suspicious Node.js or encoded PowerShell execution from user AppData</description>
+    <mitre>
+      <id>T1059.007</id>
+    </mitre>
+    <group>windows,ottercookie,execution,</group>
+  </rule>
+
+  <rule id="100102" level="8">
+    <if_group>sysmon_event_11</if_group>
+    <field name="win.eventdata.targetFilename">AppData.Roaming.otter|AppData.Local.Temp.wallet_dump\.tmp</field>
+    <description>OtterCookie Infostealer — Staging or wallet harvesting file created under AppData</description>
+    <mitre>
+      <id>T1555.003</id>
+    </mitre>
+    <group>windows,ottercookie,credential_access,</group>
+  </rule>
+
+  <rule id="100103" level="9">
+    <if_group>sysmon_event_13</if_group>
+    <field name="win.eventdata.targetObject">CurrentVersion.Run.NodeUpdater|CurrentVersion.Run.BrowserHelper</field>
+    <description>OtterCookie Infostealer — Registry Run key persistence mechanism detected</description>
+    <mitre>
+      <id>T1547.001</id>
+    </mitre>
+    <group>windows,ottercookie,persistence,</group>
+  </rule>
+</group>

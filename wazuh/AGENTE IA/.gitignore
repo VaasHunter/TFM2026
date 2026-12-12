@@ -1,7 +1,23 @@
+# Environment & secrets
 .env
+
+# Python artifacts & virtualenvs
 __pycache__/
 *.pyc
+venv/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Runtime inputs, generated rules, state, and locks
 pending_review/
 inputs/
 rules_repo.json
+rules_repo.json.tmp
+rules_repo.json.lock
+*.log
+
+# OS artifacts
 .DS_Store
